@@ -1,13 +1,51 @@
 # 书海阁小说爬虫
 
-从 [书海阁小说网](https://m.shuhaige.net) 爬取小说全部章节，合并保存为单个 UTF-8 TXT 文件。
+从 [书海阁小说网](https://m.shuhaige.net) 爬取小说全部章节，合并保存为单个 UTF-8 TXT 文件。提供 **GUI 图形界面**（exe）和命令行两种使用方式。
 
 ## 环境要求
 
 - Python 3.7+（本机验证：Python 3.12）
 - 依赖安装：`pip install -r requirements.txt`
 
-## 快速开始
+## GUI 图形界面（推荐）
+
+双击 `书海阁小说爬虫.exe` 启动，无需 Python 环境。exe 可单独分发——数据目录（`cache/`、`output/`）会自动创建在 exe 所在目录，设置（并发数/间隔/输出目录）通过 QSettings 持久化，重启后自动恢复。
+
+### 界面预览
+
+**书库 / 搜索**（卡片展示 + 筛选 + 爬取进度）：
+
+![书库与搜索界面](docs/images/gui-library.png)
+
+**未完成列表**（中断的书可一键续传）：
+
+![未完成列表面板](docs/images/gui-unfinished.png)
+
+### 功能
+
+- **首页书库**：卡片网格（固定每行 5 列、统一间距）展示，含封面图，支持分类/状态/排序过滤和翻页
+- **搜索**：输入书名搜索（调用站点搜索接口），结果同样以卡片展示并支持翻页；加载期间显示忙碌动画
+- **选书爬取**：点击卡片查看书籍详情和 `book_id`，点"开始爬取"即后台下载；book_id 自动作为爬取参数
+- **未完成列表**：第二个标签页自动列出所有中断的书籍，显示进度/章节数/最后爬取章节，点"继续下载"即可断点续传；进度从已下载章节处继续，不会归零
+- **速度设置**：可自行设置并发数（1–8）和请求间隔（0.2–10 秒），设置自动保存
+- **输出目录**：可自定义输出目录，一键"打开目录"查看结果；留空则用 exe 同级的 `output/`
+- **进度显示**：进度条下方显示当前章节和完成数；遇限流会在进度区显示黄色提示
+- **停止**：爬取中可点"停止"（0.2 秒内响应），已下载章节保留在缓存，下次自动续传
+
+生成 exe（开发者）：
+
+```bash
+python build_exe.py
+# 产物：dist/书海阁小说爬虫.exe
+```
+
+源码方式启动 GUI：
+
+```bash
+python app_gui.py
+```
+
+## 命令行方式
 
 ### 1. 测试运行（推荐先跑）
 
@@ -76,7 +114,7 @@ python scrape_shuhaige.py 123456
 
 ## 断点续爬与失败重跑
 
-**同一个 book_id 只用一份缓存目录 `cache/temp_<书籍ID>/`**，统一放在 `cache/` 文件夹下，不区分全量/测试模式。核心规则：
+**同一个 book_id 只用一份缓存目录 `cache/temp_<书籍ID>/`**，统一放在 `cache/` 文件夹下，不区分全量/测试模式。exe 模式下 `cache/` 位于 exe 所在目录，源码模式下位于项目根目录。核心规则：
 
 > 只要缓存目录里还有未完成的章节，运行同一个命令就会**自动续上**；缓存不存在时才从头完整下载。
 
@@ -123,9 +161,17 @@ python scrape_shuhaige.py 136869 --retry-failed
 
 ```
 Shuhai_Ge_novel_website_crawler-main/
-├── scrape_shuhaige.py   # 主爬虫脚本（单文件）
+├── app_gui.py           # GUI 主界面（入口，Ant Design 风格）
+├── gui_worker.py        # 爬取后台线程（Qt 信号上报进度/限流）
+├── browse_worker.py     # 书库/搜索异步加载线程
+├── cover_loader.py      # 封面缩略图异步加载
+├── shuhaige_api.py      # 站点接口：书库过滤 / 搜索
+├── scrape_shuhaige.py   # 爬取核心（CLI + 供 GUI 调用的 crawl()）
+├── build_exe.py         # PyInstaller 打包脚本
 ├── requirements.txt     # Python 依赖
 ├── README.md            # 本说明文档
+├── docs/images/         # README 界面截图
+├── dist/                # 打包产物：书海阁小说爬虫.exe
 ├── output/              # 输出目录（已爬取的书 + 失败列表）
 └── cache/               # 缓存目录
     └── temp_<书籍ID>/   # 每本书一份缓存（章节 + directory.json），全部成功后自动清理

@@ -13,3 +13,7 @@ test_output.txt
 
 # 爬取结果（数据文件，不纳入版本控制）
 output/*.txt
+
+# PyInstaller 构建中间产物（exe 产物 dist/ 保留，便于分发）
+build/
+*.spec

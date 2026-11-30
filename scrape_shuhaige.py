@@ -30,7 +30,18 @@ if sys.platform == "win32":
         pass
 
 # ======================== 配置 ========================
-BASE_DIR = Path(__file__).resolve().parent
+def _resolve_base_dir():
+    """确定数据根目录。
+
+    - 源码运行：脚本所在目录
+    - PyInstaller exe 运行：exe 所在目录（__file__ 指向临时解压目录，退出即删，不能用）
+    """
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = _resolve_base_dir()
 BOOK_ID = "85814"
 BASE_URL = f"https://m.shuhaige.net/{BOOK_ID}/"
 DIR_WORKERS = 2
@@ -51,6 +62,19 @@ TEST_FIRST = False
 class SiteBannedError(Exception):
     """站点持续封禁，主动中止以便下次续跑"""
 
+
+class CrawlStopped(Exception):
+    """用户主动停止爬取"""
+
+
+def interruptible_sleep(seconds, chunk=0.2):
+    """可被 stop_flag 中断的休眠，避免停止时卡在长 sleep 上。"""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stop_flag:
+            raise CrawlStopped()
+        time.sleep(min(chunk, max(0, end - time.monotonic())))
+
 # 请求头池：轮换 UA 降低被识别为固定客户端的概率
 # 注意：IP 级封禁时换 UA 无效，此处仅降低触发概率
 USER_AGENTS = [
@@ -62,6 +86,31 @@ USER_AGENTS = [
 ]
 OUTPUT_DIR = BASE_DIR / "output"
 CACHE_DIR = BASE_DIR / "cache"
+
+# GUI 进度回调钩子：set_notifier(fn) 后，fn(event, **data) 会被调用。
+# 事件：status / progress / done / error。CLI 模式下为 None，行为不变。
+notifier = None
+stop_flag = False
+
+
+def set_notifier(fn):
+    """设置进度回调（GUI 调用）；fn(event, **kwargs)"""
+    global notifier
+    notifier = fn
+
+
+def request_stop():
+    """请求停止爬取（GUI 调用），在当前章节下载完后停下"""
+    global stop_flag
+    stop_flag = True
+
+
+def _notify(event, **data):
+    if notifier:
+        try:
+            notifier(event, **data)
+        except Exception:
+            pass  # 回调异常不影响爬取
 AD_WORDS = [
     "小主，这个章节后面还有哦，请点击下一页继续阅读，后面更精彩！",
     "这章没有结束，请点击下一页继续阅读！",
@@ -132,7 +181,7 @@ def safe_request(url):
             now = time.monotonic()
             wait = max(0.0, current_delay + random.uniform(0, 0.3) - (now - last_request_time))
             if wait > 0:
-                time.sleep(wait)
+                interruptible_sleep(wait)
             last_request_time = time.monotonic()
         try:
             resp = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
@@ -169,10 +218,12 @@ def safe_request(url):
                 else:
                     wait = min(attempt * 5, 30) + random.uniform(0, 3)
                     label = "限流" if is_conn else "错误"
+            msg = f"{label}：{wait:.0f}s后重试({attempt}/{MAX_RETRIES})，间隔→{current_delay:.1f}s"
             with progress_lock:
-                print(f"\n  [WARN] {label} {wait:.0f}s后重试({attempt}/{MAX_RETRIES}) "
-                      f"间隔→{current_delay:.1f}s 连续封禁={consecutive_bans}", flush=True)
-            time.sleep(wait)
+                print(f"\n  [WARN] {msg} 连续封禁={consecutive_bans}", flush=True)
+            _notify("rate_limit", text=msg, attempt=attempt, wait=wait,
+                    bans=consecutive_bans, delay=current_delay)
+            interruptible_sleep(wait)
 
 
 def log_line(message):
@@ -255,6 +306,55 @@ def load_directory_cache(book_id):
     except Exception:
         pass
     return None
+
+
+def get_unfinished_books():
+    """扫描 cache/ 返回未完成书籍列表。
+
+    每本书从 cache/temp_<id>/ 反推：
+    - 已缓存章节文件数 = 进度
+    - directory.json 提供书名和总章节数
+    返回字典列表，按最近修改时间倒序。
+    """
+    result = []
+    if not CACHE_DIR.exists():
+        return result
+    for d in CACHE_DIR.iterdir():
+        if not d.is_dir() or not d.name.startswith("temp_"):
+            continue
+        book_id = d.name[len("temp_"):]
+        cached_files = sorted(
+            f for f in d.glob("*.txt") if re.fullmatch(r"\d{6}\.txt", f.name)
+            and f.stat().st_size > 0
+        )
+        count = len(cached_files)
+        if count == 0:
+            continue  # 空缓存不算未完成
+        cached = load_directory_cache(book_id)
+        if cached:
+            title, chapters = cached
+            total = len(chapters)
+        else:
+            title, total = f"book_id={book_id}", 0
+        # 最后缓存的章节标题
+        last_title = ""
+        if cached_files:
+            try:
+                last = cached_files[-1].read_text(encoding="utf-8").split("\n")[0]
+                last_title = last
+            except Exception:
+                pass
+        mtime = max((f.stat().st_mtime for f in cached_files), default=d.stat().st_mtime)
+        result.append({
+            "book_id": book_id,
+            "title": title,
+            "done": count,
+            "total": total,
+            "last_chapter": last_title,
+            "mtime": mtime,
+        })
+    result.sort(key=lambda x: x["mtime"], reverse=True)
+    return result
 
 
 def fetch_all_directory_pages(book_id):
@@ -343,6 +443,9 @@ def download_chapter(chapter, temp_dir):
     title = chapter["title"]
     current_url = chapter["url"]
 
+    if stop_flag:
+        return (idx, title, None)  # None = 用户停止，不计入失败
+
     try:
         all_paragraphs = []
         page_count = 0
@@ -382,9 +485,10 @@ def download_chapter(chapter, temp_dir):
                 extra = f" +{page_count}页" if page_count else ""
                 pct = done * 100 // total_chapters if total_chapters else 0
                 print(f"\r[{bar}] {pct}% {done}/{total_chapters}{extra}  {title}", end="", flush=True)
+        _notify("progress", done=done, total=total_chapters, title=title, pages=page_count)
         return (idx, title, True)
-    except SiteBannedError:
-        raise  # 站点持续封禁，透传给主入口中止整个任务
+    except (SiteBannedError, CrawlStopped):
+        raise  # 封禁/停止，透传给主入口
     except Exception as e:
         with stats_lock:
             fail_count += 1
@@ -406,6 +510,9 @@ def merge_temp_files(title, output_file=None):
     if output_file is None:
         output_file = OUTPUT_DIR / f"{safe_filename(title)}.txt"
     output_file = Path(output_file)
+    # 若传入的是目录（GUI 的输出目录），自动拼上书名文件名
+    if output_file.is_dir():
+        output_file = output_file / f"{safe_filename(title)}.txt"
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
     files = sorted(
@@ -470,14 +577,19 @@ def parse_args():
     return p.parse_args()
 
 
-def main():
-    global temp_dir, total_chapters, CH_WORKERS, DIR_WORKERS, current_delay
-    args = parse_args()
+def crawl(book_id, workers=None, dir_workers=None, delay=None,
+          test=False, retry_failed=False, output=None):
+    """可编程爬取入口（GUI 调用）。返回输出文件路径。
+
+    进度通过 set_notifier() 注册的回调上报。
+    """
+    global temp_dir, total_chapters, CH_WORKERS, DIR_WORKERS, current_delay, stop_flag, completed_count
+    stop_flag = False
+    completed_count = 0
     # 硬性上限：防止设置过于激进触发站点封禁
-    CH_WORKERS = min(MAX_WORKERS, max(1, args.workers))
-    DIR_WORKERS = min(MAX_WORKERS, max(1, args.dir_workers))
-    current_delay = max(MIN_DELAY, args.delay)
-    book_id = args.book_id
+    CH_WORKERS = min(MAX_WORKERS, max(1, workers if workers is not None else CH_WORKERS))
+    DIR_WORKERS = min(MAX_WORKERS, max(1, dir_workers if dir_workers is not None else DIR_WORKERS))
+    current_delay = max(MIN_DELAY, delay if delay is not None else CH_DELAY)
 
     print("=" * 60)
     print("  书海阁小说爬虫 - 加速稳定版")
@@ -485,12 +597,13 @@ def main():
     print(f"  目录: {DIR_WORKERS}线程 | 章节: {CH_WORKERS}线程 | 全局间隔: {current_delay}s（限流自动增大）")
     print("=" * 60)
     print()
+    _notify("status", text=f"正在初始化《{book_id}》...")
 
     create_session()
     print("[网络] Session 就绪\n")
 
     global book_title
-    if args.retry_failed:
+    if retry_failed:
         # 重跑模式：先取书名（失败列表以书名为 key），再读取待重跑章节
         html = safe_request(f"https://m.shuhaige.net/{book_id}/")
         soup = BeautifulSoup(html, "html.parser")
@@ -504,7 +617,7 @@ def main():
         print(f"[重跑] 《{book_title}》读取 {len(chapters)} 个失败章节")
     else:
         # 优先用目录缓存：IP 封禁期也能从断点续爬，无需重复请求目录页
-        cached = load_directory_cache(book_id) if not args.test else None
+        cached = load_directory_cache(book_id) if not test else None
         if cached:
             book_title, chapters = cached
             print(f"[目录缓存] 《{book_title}》读取 {len(chapters)} 章（跳过网络请求）")
@@ -516,14 +629,14 @@ def main():
             return
 
     # 测试模式
-    if args.test:
+    if test:
         chapters = chapters[:5]
         total_chapters = len(chapters)
         print(f"[测试] 仅下载前 {total_chapters} 章")
 
     # 缓存目录：同一个 book_id 只用一份 temp_{book_id}，全量/续爬共用。
     # --test 用独立临时目录且用完即删，不落地到缓存，避免污染全量进度。
-    if args.test:
+    if test:
         import tempfile
         temp_dir = tempfile.mkdtemp(prefix=f"temp_{book_id}_test_")
     else:
@@ -531,7 +644,7 @@ def main():
         cache_path.mkdir(parents=True, exist_ok=True)
         temp_dir = str(cache_path)
 
-    if not args.retry_failed:
+    if not retry_failed:
         for i, ch in enumerate(chapters):
             ch["index"] = i
 
@@ -549,43 +662,66 @@ def main():
         print("[新任务] 无未完成缓存，开始完整下载")
 
     total_chapters = len(chapters)
+    # 续传时把已跳过的章节计入进度，GUI 进度条从 skipped 处继续
+    completed_count = skipped
+    if skipped:
+        _notify("progress", done=skipped, total=total_chapters,
+                title="（续传，跳过已完成章节）", pages=0)
     print(f"[下载] 开始下载 {len(pending)} / {total_chapters} 章...\n")
     start_time = time.time()
     failed_list = []
+    stopped = False
 
     if pending:
         with ThreadPoolExecutor(max_workers=CH_WORKERS) as executor:
             futures = {executor.submit(download_chapter, ch, temp_dir): ch for ch in pending}
-            for future in as_completed(futures):
-                idx, title, ok = future.result()
-                if not ok:
-                    failed_list.append((idx, futures[future]))
+            try:
+                for future in as_completed(futures):
+                    idx, title, ok = future.result()
+                    if ok is None:
+                        continue  # 用户主动停止，不计失败
+                    if not ok:
+                        failed_list.append((idx, futures[future]))
+            except CrawlStopped:
+                # 用户停止：取消所有未开始的任务，不再等待
+                stopped = True
+                for f in futures:
+                    f.cancel()
+                print("\n[停止] 用户中止，已取消剩余任务")
 
     elapsed = time.time() - start_time
     success = total_chapters - len(failed_list)
+    if stopped:
+        success = sum(1 for i in range(total_chapters)
+                      if os.path.exists(os.path.join(temp_dir, f"{i:06d}.txt")))
+        print(f"\n[停止] 已完成 {success}/{total_chapters} 章，缓存已保留")
+        session.close()
+        _notify("stopped", done=success, total=total_chapters, title=book_title)
+        return ""
     print(f"\n[OK] {success}/{total_chapters} 章成功, {len(failed_list)} 失败")
     print(f"[耗时] {elapsed:.1f} 秒 ({elapsed / 60:.1f} 分钟)")
 
     # 合并（仅非测试模式输出正式文件）
-    if not args.test:
-        written, out_path = merge_temp_files(book_title, args.output)
+    _notify("status", text="正在合并章节...")
+    if not test:
+        written, out_path = merge_temp_files(book_title, output)
         print(f"[合并] 写入 {written} 章")
-        if not args.retry_failed and written < total_chapters:
+        if not retry_failed and written < total_chapters:
             print(f"[WARN] 合并写入 {written} 章，少于目录 {total_chapters} 章！")
         failed_path = write_failed_list(failed_list, book_title)
         if failed_path:
             print(f"[失败列表] {failed_path}（可用 --retry-failed 重跑）")
-        elif args.retry_failed:
+        elif retry_failed:
             # 重跑全部成功，删掉失败列表
             Path(OUTPUT_DIR / f"{safe_filename(book_title)}.failed.txt").unlink(missing_ok=True)
         size = os.path.getsize(out_path)
         print(f"\n[文件] {out_path}: {size / 1024:.1f} KB")
     else:
         # 测试模式也合并，输出到测试文件
-        written, out_path = merge_temp_files(book_title, args.output or str(BASE_DIR / "test_output.txt"))
+        written, out_path = merge_temp_files(book_title, output or str(BASE_DIR / "test_output.txt"))
         print(f"[测试合并] 写入 {written} 章 -> {out_path}")
 
-    if args.test:
+    if test:
         # 测试模式：临时目录用完即删，不碰正式缓存
         shutil.rmtree(temp_dir, ignore_errors=True)
     elif not failed_list:
@@ -594,6 +730,23 @@ def main():
     # 有失败时保留缓存，供下次运行同一命令自动续传
     session.close()
     print("\n[完成] 全部完成!")
+    _notify("done", output=str(out_path), written=written, success=success,
+            total=total_chapters, failed=len(failed_list), title=book_title)
+    return str(out_path)
+
+
+def main():
+    """CLI 入口：解析参数后调用 crawl()"""
+    args = parse_args()
+    return crawl(
+        book_id=args.book_id,
+        workers=args.workers,
+        dir_workers=args.dir_workers,
+        delay=args.delay,
+        test=args.test,
+        retry_failed=args.retry_failed,
+        output=args.output,
+    )
 
 
 if __name__ == "__main__":
