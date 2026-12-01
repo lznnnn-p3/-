@@ -161,6 +161,7 @@ class ReaderWindow(QMainWindow):
         self._want_index = None     # 期望加载的章节序号（串行加载用）
         self._want_ok = None
         self._want_fail = None
+        self._want_prefetch_only = False
         self._has_more = has_more
         self._loading_dir = False
         self._dir_expanded = True
@@ -823,15 +824,17 @@ class ReaderWindow(QMainWindow):
             self._apply_text_style()
 
     # ---------- 章节加载 ----------
-    def _start_chapter_worker(self, idx, on_ok, on_fail):
-        """启动章节加载。
+    def _start_chapter_worker(self, idx, on_ok, on_fail, prefetch_only=False):
+        """启动章节加载（或仅预取）。
 
         不并发：同一时刻只允许一个 worker。切换章节时若已有 worker 在跑，
         只登记最新目标，等它结束后再加载最新章，避免线程堆积导致崩溃。
+        prefetch_only=True 时不抓当前章、不弹遮罩，只把后两章补进缓存。
         """
         self._want_index = idx
         self._want_ok = on_ok
         self._want_fail = on_fail
+        self._want_prefetch_only = prefetch_only
         if self._worker is not None and self._worker.isRunning():
             # 已有任务在跑，标记取消；它结束后会接着加载最新目标
             self._worker.cancel()
@@ -842,7 +845,8 @@ class ReaderWindow(QMainWindow):
         idx = self._want_index
         if idx is None:
             return
-        worker = ChapterWorker(self.book_id, list(self.chapters), idx, prefetch=2)
+        worker = ChapterWorker(self.book_id, list(self.chapters), idx, prefetch=2,
+                               prefetch_only=self._want_prefetch_only)
         self._worker = worker
         self._workers.append(worker)
 
@@ -891,6 +895,8 @@ class ReaderWindow(QMainWindow):
             text = reader.fetch_chapter_text(self.book_id, ch)
             self._hide_read_loading()
             self._show(idx, text, cached=True)
+            # 命中缓存也要把预取窗口往前滑：静默补当前章后两章，失败/无线程都无感
+            self._start_chapter_worker(idx, None, None, prefetch_only=True)
             return
 
         self.lbl_status.setText("加载中...")

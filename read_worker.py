@@ -36,18 +36,22 @@ class DirectoryPageWorker(QThread):
 class ChapterWorker(QThread):
     """异步加载一章正文；同时预加载后面 N 章到内存缓存。
 
+    prefetch_only=True 时只做预取，不抓当前章、不发信号（用于命中缓存时滑动预取窗口）。
+
     支持协作式取消：调用 cancel() 后线程在下一个检查点自行退出，
     不会强杀，避免 QThread 析构崩溃。
     """
     ok = Signal(int, str)           # index, text
     failed = Signal(int, str)       # index, error
 
-    def __init__(self, book_id, chapters, index, prefetch=2, parent=None):
+    def __init__(self, book_id, chapters, index, prefetch=2, parent=None,
+                 prefetch_only=False):
         super().__init__(parent)
         self.book_id = book_id
         self.chapters = chapters
         self.index = index
         self.prefetch = prefetch
+        self.prefetch_only = prefetch_only
         self._cancelled = False
 
     def cancel(self):
@@ -57,16 +61,17 @@ class ChapterWorker(QThread):
     def run(self):
         if self._cancelled:
             return
-        try:
-            target = self.chapters[self.index]
-            text = reader.fetch_chapter_text(self.book_id, target)
-            if self._cancelled:
+        if not self.prefetch_only:
+            try:
+                target = self.chapters[self.index]
+                text = reader.fetch_chapter_text(self.book_id, target)
+                if self._cancelled:
+                    return
+                self.ok.emit(self.index, text)
+            except Exception as e:
+                if not self._cancelled:
+                    self.failed.emit(self.index, str(e))
                 return
-            self.ok.emit(self.index, text)
-        except Exception as e:
-            if not self._cancelled:
-                self.failed.emit(self.index, str(e))
-            return
 
         # 预加载后续章节（下一章、下下章），失败静默忽略
         for nxt in range(self.index + 1, min(self.index + 1 + self.prefetch, len(self.chapters))):
