@@ -293,8 +293,52 @@ class ReaderWindow(QMainWindow):
 
         h.addWidget(self.read_area, 1)
 
+        # 加载遮罩：覆盖整个窗口（目录栏 + 正文 + 翻章按钮），加载期间阻止操作
+        self.read_overlay = QWidget(self.centralWidget())
+        self.read_overlay.setStyleSheet("background: rgba(255,255,255,0.82);")
+        rov = QVBoxLayout(self.read_overlay)
+        rov.setAlignment(Qt.AlignCenter)
+        self.read_loading_bar = QProgressBar()
+        self.read_loading_bar.setRange(0, 0)
+        self.read_loading_bar.setTextVisible(False)
+        self.read_loading_bar.setFixedWidth(220)
+        rov.addWidget(self.read_loading_bar)
+        self.read_loading_label = QLabel("正在加载章节...")
+        self.read_loading_label.setAlignment(Qt.AlignCenter)
+        self.read_loading_label.setObjectName("hint")
+        rov.addWidget(self.read_loading_label)
+        self.read_overlay.hide()
+
         # 所有控件就绪后再应用字号与主题
         self._apply_text_style()
+
+    # ---------- 阅读加载遮罩 ----------
+    def _show_read_loading(self, text="正在加载章节..."):
+        self.read_loading_label.setText(text)
+        self.btn_prev.setEnabled(False)
+        self.btn_next.setEnabled(False)
+        self.btn_toggle_dir.setEnabled(False)
+        self.combo_blocked = True
+        geo = self.centralWidget().geometry()
+        self.read_overlay.setGeometry(0, 0, geo.width(), geo.height())
+        self.read_overlay.raise_()
+        self.read_overlay.show()
+
+    def _hide_read_loading(self):
+        self.read_overlay.hide()
+        self.combo_blocked = False
+        self.btn_toggle_dir.setEnabled(True)
+        # 翻章按钮可用性由当前章节位置决定
+        self.btn_prev.setEnabled(self.index > 0)
+        self.btn_next.setEnabled(
+            self.index < len(self.chapters) - 1 or self._has_more
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.read_overlay.isVisible():
+            geo = self.centralWidget().geometry()
+            self.read_overlay.setGeometry(0, 0, geo.width(), geo.height())
 
     # ---------- 目录加载 ----------
     def jump_to(self, index):
@@ -404,6 +448,10 @@ class ReaderWindow(QMainWindow):
             f"QListWidget::item:hover {{ background:#e6f4ff; color:{TEXT}; }}"
         )
         self.dir_loading.setStyleSheet(f"color:{fg}; font-size:12px;")
+        # 加载遮罩跟随主题（半透明主题色）
+        overlay_bg = "rgba(20,20,20,0.82)" if dark else "rgba(255,255,255,0.85)"
+        self.read_overlay.setStyleSheet(f"background:{overlay_bg};")
+        self.read_loading_label.setStyleSheet(f"color:{fg}; font-size:14px;")
         # 页码：白底小标签，和主题背景区分开
         page_fg = "#303133" if not dark else "#c8c8c8"
         page_bg = "#ffffff" if not dark else "#3a3a3a"
@@ -565,20 +613,22 @@ class ReaderWindow(QMainWindow):
         self.dir_list.setCurrentRow(idx)
         if reader.cache_has(self.book_id, idx):
             text = reader.fetch_chapter_text(self.book_id, ch)
+            self._hide_read_loading()
             self._show(idx, text, cached=True)
             return
 
         self.lbl_status.setText("加载中...")
         self.text.setPlainText("")
-        self.btn_prev.setEnabled(idx > 0)
-        self.btn_next.setEnabled(idx < len(self.chapters) - 1)
+        self._show_read_loading("正在加载章节...")
 
         def on_ok(i, text):
             if seq == self._load_seq:
+                self._hide_read_loading()
                 self._show(i, text, cached=False)
 
         def on_fail(i, err):
             if seq == self._load_seq:
+                self._hide_read_loading()
                 self.lbl_status.setText("加载失败")
                 self.text.setPlainText(
                     f"本章加载失败。\n\n{err}\n\n可点「下一章」继续，或稍后重试。"
@@ -667,6 +717,7 @@ class MainWindow(QMainWindow):
         self.books = []
         self.worker = None
         self.browse_worker = None
+        self._retired_browse_workers = []  # 已终止但尚未安全释放的浏览线程
         self.cover_loaders = []
         # 设置持久化（写入用户配置目录，不随 exe 重启丢失）
         self.settings = QSettings("ShuhaigeCrawler", "Settings")
@@ -777,14 +828,14 @@ class MainWindow(QMainWindow):
         self.search_box.setPlaceholderText("输入书名搜索，例如：斗破苍穹")
         self.search_box.setFixedWidth(340)
         self.search_box.returnPressed.connect(self.do_search)
-        btn_search = QPushButton("搜索")
-        btn_search.clicked.connect(self.do_search)
-        btn_home = QPushButton("书库首页")
-        btn_home.setObjectName("secondary")
-        btn_home.clicked.connect(self.show_library)
+        self.btn_browse_search = QPushButton("搜索")
+        self.btn_browse_search.clicked.connect(self.do_search)
+        self.btn_home = QPushButton("书库首页")
+        self.btn_home.setObjectName("secondary")
+        self.btn_home.clicked.connect(self.show_library)
         top.addWidget(self.search_box)
-        top.addWidget(btn_search)
-        top.addWidget(btn_home)
+        top.addWidget(self.btn_browse_search)
+        top.addWidget(self.btn_home)
         v.addLayout(top)
 
         # 标签页：书库 / 未完成
@@ -1056,8 +1107,8 @@ class MainWindow(QMainWindow):
         self.cmb_status = QComboBox()
         for value, label in api.STATUS_OPTIONS:
             self.cmb_status.addItem(label, value)
-        btn_filter = QPushButton("应用筛选")
-        btn_filter.clicked.connect(self.apply_filter)
+        self.btn_apply_filter = QPushButton("应用筛选")
+        self.btn_apply_filter.clicked.connect(self.apply_filter)
         for text, widget in [
             ("排序:", self.cmb_sort), ("分类:", self.cmb_category), ("状态:", self.cmb_status)
         ]:
@@ -1066,7 +1117,7 @@ class MainWindow(QMainWindow):
             fl.addWidget(lab)
             fl.addWidget(widget)
             fl.addSpacing(8)
-        fl.addWidget(btn_filter)
+        fl.addWidget(self.btn_apply_filter)
         fl.addStretch()
         self.filter_box.setLayout(fl)
         lay.addWidget(self.filter_box)
@@ -1087,8 +1138,8 @@ class MainWindow(QMainWindow):
         lv.addWidget(self.scroll)
         splitter.addWidget(left)
 
-        # 加载遮罩：覆盖在卡片区上方，异步请求期间显示
-        self.loading_overlay = QWidget(left)
+        # 加载遮罩：覆盖整个书库标签页（含筛选、卡片、翻页按钮），异步请求期间显示
+        self.loading_overlay = QWidget(self.tab_browse)
         self.loading_overlay.setStyleSheet(
             f"background: rgba(255,255,255,0.92); border-radius: 8px;"
         )
@@ -1187,24 +1238,44 @@ class MainWindow(QMainWindow):
         self.load_library()
 
     def _show_loading(self, text="正在加载..."):
-        """显示卡片区加载遮罩"""
-        self.scroll.setEnabled(False)
+        """显示覆盖整个书库标签页的加载遮罩，并禁用翻页/筛选按钮"""
         self.loading_label.setText(text)
-        geo = self.scroll.geometry()
+        # 禁用需要请求的按钮，避免加载期间重复触发
+        self.btn_prev.setEnabled(False)
+        self.btn_next.setEnabled(False)
+        self.btn_browse_search.setEnabled(False)
+        self.btn_home.setEnabled(False)
+        self.btn_apply_filter.setEnabled(False)
+        geo = self.tab_browse.geometry()
         self.loading_overlay.setGeometry(0, 0, geo.width(), geo.height())
         self.loading_overlay.raise_()
         self.loading_overlay.show()
 
     def _hide_loading(self):
         self.loading_overlay.hide()
-        self.scroll.setEnabled(True)
+        # 恢复按钮（翻页按钮的具体可用性由 _reload_page 决定，这里先启用）
+        self.btn_prev.setEnabled(True)
+        self.btn_next.setEnabled(True)
+        self.btn_browse_search.setEnabled(True)
+        self.btn_home.setEnabled(True)
+        self.btn_apply_filter.setEnabled(True)
 
     def _start_browse(self, worker, success_msg):
         """启动异步浏览请求并显示加载动画"""
-        # 若上一次请求还在跑，先停掉
-        if self.browse_worker and self.browse_worker.isRunning():
-            self.browse_worker.terminate()
-            self.browse_worker.wait(200)
+        # 先结束上一次请求：terminate 后必须 wait 并保留引用直到线程真正结束，
+        # 否则 QThread 对象被 GC 时进程会崩溃
+        old = self.browse_worker
+        if old and old is not worker:
+            if old.isRunning():
+                old.terminate()
+                old.wait(500)
+            # terminate/wait 后线程已结束，可安全安排删除
+            self._retired_browse_workers.append(old)
+            old.deleteLater()
+        # 清理 retired 列表（引用只保留到 deleteLater 生效）
+        self._retired_browse_workers = [
+            w for w in self._retired_browse_workers if w.isRunning()
+        ]
         self.browse_worker = worker
         self._show_loading("正在加载书库..." if worker.kind == "library" else "正在搜索...")
 
@@ -1269,7 +1340,12 @@ class MainWindow(QMainWindow):
             w = item.widget()
             if w:
                 w.deleteLater()
-        self.cover_loaders.clear()
+        # 取消旧的封面加载线程；仍在运行的继续持有引用，避免 QThread 析构崩溃
+        for loader in list(self.cover_loaders):
+            loader.cancel()
+        self.cover_loaders = [
+            loader for loader in self.cover_loaders if loader.isRunning()
+        ]
 
         for i, b in enumerate(self.books):
             row, col = divmod(i, COLS)
@@ -1280,9 +1356,18 @@ class MainWindow(QMainWindow):
             if b.get("cover"):
                 loader = CoverLoader(i, b["cover"])
                 loader.loaded.connect(self.on_cover_loaded)
+                # 线程结束后自动从列表移除，析构前保持引用
+                loader.finished.connect(
+                    lambda l=loader: self._release_cover_loader(l)
+                )
                 self.cover_loaders.append(loader)
                 loader.start()
         self.lbl_page.setText(f"第 {self.page} 页")
+
+    def _release_cover_loader(self, loader):
+        if loader in self.cover_loaders:
+            self.cover_loaders.remove(loader)
+        loader.deleteLater()
 
     def on_card_click(self, book):
         self.lbl_selected.setText(book["title"])
@@ -1545,7 +1630,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self.loading_overlay.isVisible():
-            geo = self.scroll.geometry()
+            geo = self.tab_browse.geometry()
             self.loading_overlay.setGeometry(0, 0, geo.width(), geo.height())
 
     def closeEvent(self, event):
