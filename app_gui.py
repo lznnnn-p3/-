@@ -7,16 +7,18 @@
 """
 import os
 import sys
+import time
 import datetime
 
-from PySide6.QtCore import Qt, QTimer, QSettings
-from PySide6.QtGui import QPixmap, QFont, QColor
+from PySide6.QtCore import Qt, QTimer, QSettings, Signal
+from PySide6.QtGui import QPixmap, QFont, QColor, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QScrollArea, QGridLayout,
     QProgressBar, QTextEdit, QMessageBox, QSplitter, QGroupBox, QSpinBox,
     QDoubleSpinBox, QFileDialog, QFrame, QTabWidget, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QTableWidgetItem, QHeaderView, QAbstractItemView, QKeySequenceEdit,
+    QListWidget, QListWidgetItem,
 )
 
 import shuhaige_api as api
@@ -24,6 +26,9 @@ import scrape_shuhaige as crawler
 from gui_worker import CrawlWorker
 from cover_loader import CoverLoader
 from browse_worker import BrowseWorker
+from read_worker import DirectoryPageWorker, ChapterWorker
+from boss_key import BossKey
+import online_reader as reader
 
 # Ant Design 风格
 PRIMARY = "#1890ff"
@@ -68,7 +73,11 @@ QHeaderView::section {{ background: #fafafa; border: none; border-right: 1px sol
 QHeaderView::section:last {{ border-right: none; }}
 QLabel#hint {{ color: {TEXT_SECONDARY}; font-size: 12px; }}
 QLabel#rate {{ color: {WARNING}; font-weight: bold; }}
+QLabel#speed {{ color: {PRIMARY}; font-size: 12px; }}
 QLabel#title {{ color: {PRIMARY}; font-size: 18px; font-weight: bold; }}
+QKeySequenceEdit {{ border: 1px solid {BORDER}; border-radius: 4px; padding: 5px 8px; background: #fff; min-height: 24px; }}
+QToolButton#collapse {{ background: transparent; border: none; color: {TEXT_SECONDARY}; padding: 2px 6px; }}
+QToolButton#collapse:hover {{ color: {PRIMARY}; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ width: 8px; background: transparent; }}
 QScrollBar::handle:vertical {{ background: #d9d9d9; border-radius: 4px; }}
@@ -77,6 +86,18 @@ QScrollBar::handle:vertical {{ background: #d9d9d9; border-radius: 4px; }}
 COLS = 5       # 固定一行5列
 CARD_W = 150
 CARD_H = 205
+
+# 阅读器主题：(背景色, 文字色)
+READER_THEMES = {
+    "白色": ("#ffffff", "#303133"),
+    "米黄": ("#f5f0e1", "#3a3226"),
+    "护眼绿": ("#cce8cf", "#2b3a2d"),
+    "夜间灰": ("#2b2b2b", "#c8c8c8"),
+    "纯黑": ("#141414", "#9e9e9e"),
+}
+READER_FONT_MIN = 12
+READER_FONT_MAX = 32
+READER_FONT_DEFAULT = 17
 
 
 class BookCard(QFrame):
@@ -118,6 +139,520 @@ class BookCard(QFrame):
         v.addWidget(meta)
 
 
+class ReaderWindow(QMainWindow):
+    """独立阅读窗口：左侧可收纳目录（滚动到底懒加载下一页），右侧正文。"""
+
+    closed = Signal()
+
+    def __init__(self, book_id, title, has_more=True, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"阅读 - {title}")
+        self.resize(980, 760)
+        self.setStyleSheet(STYLE)
+        self.book_id = str(book_id)
+        self.book_title = title
+        self.chapters = []          # 已加载的全部章节（跨页累积）
+        self.index = 0
+        self.cover = ""
+        self._worker = None
+        self._dir_worker = None
+        self._workers = []          # 保持 QThread 引用直到线程真正结束
+        self._load_seq = 0          # 章节加载序号，用于丢弃过期结果
+        self._want_index = None     # 期望加载的章节序号（串行加载用）
+        self._want_ok = None
+        self._want_fail = None
+        self._page = 0              # 已加载到第几页目录
+        self._has_more = has_more
+        self._loading_dir = False
+        self._dir_expanded = True
+        self._pending_start = 0
+        # 阅读样式（持久化）
+        self._settings = QSettings("ShuhaigeCrawler", "Reader")
+        self._font_size = int(self._settings.value("font_size", READER_FONT_DEFAULT))
+        self._theme = str(self._settings.value("theme", "白色"))
+        if self._theme not in READER_THEMES:
+            self._theme = "白色"
+
+        central = QWidget()
+        central.setObjectName("readRoot")
+        central.setAutoFillBackground(True)
+        self.setCentralWidget(central)
+        h = QHBoxLayout(central)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        # ---------- 左侧目录栏 ----------
+        self.dir_panel = QWidget()
+        self.dir_panel.setObjectName("dirPanel")
+        self.dir_panel.setFixedWidth(230)
+        self.dir_panel.setStyleSheet(f"background:#fff; border-right:1px solid {BORDER};")
+        dv = QVBoxLayout(self.dir_panel)
+        dv.setContentsMargins(8, 8, 4, 8)
+        dv.setSpacing(6)
+        lbl = QLabel("目录")
+        lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:12px; font-weight:bold;")
+        dv.addWidget(lbl)
+        self.dir_list = QListWidget()
+        self.dir_list.setStyleSheet(
+            "QListWidget { border:none; background:#fff; outline:none; }"
+            "QListWidget::item { padding:6px 4px; border-radius:4px; }"
+            "QListWidget::item:selected { background:%s; color:#fff; }"
+            "QListWidget::item:hover { background:#e6f4ff; color:%s; }"
+            % (PRIMARY, TEXT)
+        )
+        self.dir_list.itemClicked.connect(self._on_dir_clicked)
+        self.dir_list.verticalScrollBar().valueChanged.connect(self._on_dir_scroll)
+        dv.addWidget(self.dir_list, 1)
+        self.dir_loading = QLabel("")
+        self.dir_loading.setObjectName("hint")
+        dv.addWidget(self.dir_loading)
+        h.addWidget(self.dir_panel)
+
+        # ---------- 右侧阅读区 ----------
+        self.read_area = QWidget()
+        self.read_area.setObjectName("readArea")
+        rv = QVBoxLayout(self.read_area)
+        rv.setContentsMargins(16, 10, 16, 10)
+        rv.setSpacing(8)
+
+        bar = QHBoxLayout()
+        self._bar_labels = []       # 工具栏普通文字标签，随主题改色
+        self.btn_toggle_dir = QPushButton("☰")
+        self.btn_toggle_dir.setFixedWidth(36)
+        self.btn_toggle_dir.setObjectName("secondary")
+        self.btn_toggle_dir.setToolTip("收纳/展开目录")
+        self.btn_toggle_dir.clicked.connect(self.toggle_dir)
+        bar.addWidget(self.btn_toggle_dir)
+        self.lbl_book = QLabel(title)
+        bar.addWidget(self.lbl_book)
+        bar.addStretch()
+
+        # 字号调节
+        lab_font = QLabel("字号")
+        self._bar_labels.append(lab_font)
+        bar.addWidget(lab_font)
+        self.btn_font_dec = QPushButton("-")
+        self.btn_font_dec.setFixedSize(36, 32)
+        self.btn_font_dec.setObjectName("secondary")
+        self.btn_font_dec.setToolTip("缩小字号")
+        self.btn_font_dec.clicked.connect(lambda: self._set_font_size(self._font_size - 1))
+        bar.addWidget(self.btn_font_dec)
+        self.lbl_font = QLabel(str(self._font_size))
+        self.lbl_font.setFixedWidth(26)
+        self.lbl_font.setAlignment(Qt.AlignCenter)
+        bar.addWidget(self.lbl_font)
+        self.btn_font_inc = QPushButton("+")
+        self.btn_font_inc.setFixedSize(36, 32)
+        self.btn_font_inc.setObjectName("secondary")
+        self.btn_font_inc.setToolTip("放大字号")
+        self.btn_font_inc.clicked.connect(lambda: self._set_font_size(self._font_size + 1))
+        bar.addWidget(self.btn_font_inc)
+
+        bar.addSpacing(12)
+        # 背景色
+        lab_theme = QLabel("背景")
+        self._bar_labels.append(lab_theme)
+        bar.addWidget(lab_theme)
+        self.cmb_theme = QComboBox()
+        self.cmb_theme.addItems(list(READER_THEMES.keys()))
+        self.cmb_theme.setCurrentText(self._theme)
+        self.cmb_theme.setFixedWidth(90)
+        self.cmb_theme.currentTextChanged.connect(self._set_theme)
+        bar.addWidget(self.cmb_theme)
+
+        bar.addSpacing(8)
+        self.lbl_status = QLabel("")
+        self.lbl_status.setAlignment(Qt.AlignCenter)
+        self.lbl_status.setMinimumWidth(64)
+        bar.addWidget(self.lbl_status)
+        rv.addLayout(bar)
+
+        self.text = QTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QTextEdit.WidgetWidth)
+        rv.addWidget(self.text, 1)
+
+        nav = QHBoxLayout()
+        self.btn_prev = QPushButton("上一章")
+        self.btn_prev.setObjectName("secondary")
+        self.btn_prev.clicked.connect(self.prev_chapter)
+        self.btn_next = QPushButton("下一章")
+        self.btn_next.clicked.connect(self.next_chapter)
+        nav.addWidget(self.btn_prev)
+        nav.addWidget(self.btn_next)
+        nav.addStretch()
+        rv.addLayout(nav)
+
+        # 阅读进度条：显示读到哪里
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(4)
+        rv.addWidget(self.progress)
+
+        h.addWidget(self.read_area, 1)
+
+        # 所有控件就绪后再应用字号与主题
+        self._apply_text_style()
+
+    # ---------- 目录加载 ----------
+    def jump_to(self, index):
+        """跳转到指定章号；若该章还没加载目录，则先加载对应页再跳。"""
+        index = max(0, int(index))
+        if index < len(self.chapters):
+            if index != self.index:
+                self._load(index)
+            return
+        # 目标章号超出已加载目录，继续加载下一页直到覆盖
+        if self._has_more:
+            self._pending_start = index
+            self.lbl_status.setText(f"正在加载到第 {index+1} 章...")
+            self._load_next_dir_page()
+
+    def load_first_page(self):
+        self._load_next_dir_page()
+
+    def _load_next_dir_page(self):
+        if self._loading_dir or not self._has_more:
+            return
+        self._loading_dir = True
+        self.dir_loading.setText("正在加载目录...")
+        worker = DirectoryPageWorker(self.book_id, self._page + 1)
+        worker.ok.connect(self._on_dir_ok)
+        worker.failed.connect(self._on_dir_failed)
+        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        self._workers.append(worker)
+        self._dir_worker = worker
+        worker.start()
+
+    def _on_dir_ok(self, title, chapters, has_more):
+        self._loading_dir = False
+        self._page += 1
+        self._has_more = has_more
+        base = len(self.chapters)
+        for i, ch in enumerate(chapters):
+            ch["index"] = base + i
+            self.chapters.append(ch)
+            self.dir_list.addItem(f"{base + i + 1}. {ch['title']}")
+        if title:
+            self.book_title = title
+            self.lbl_book.setText(title)
+        self.dir_loading.setText("" if has_more else "已加载全部目录")
+        # 首次加载完成 / 需要跳到尚未加载的章节
+        target = getattr(self, "_pending_start", 0)
+        if base == 0 and self.chapters:
+            target = min(max(0, target), 10**9)
+            if target < len(self.chapters):
+                self._pending_start = 0
+                self._load(target)
+            elif self._has_more:
+                # 目标章节在后面几页，继续加载
+                self._load_next_dir_page()
+            else:
+                self._pending_start = 0
+                self._load(len(self.chapters) - 1)
+        elif target and target >= base and target < len(self.chapters):
+            # 续读目标已进入范围
+            self._pending_start = 0
+            self._load(target)
+
+    def _on_dir_failed(self, page, err):
+        self._loading_dir = False
+        self.dir_loading.setText(f"目录加载失败：{err}")
+
+    def _on_dir_scroll(self, value):
+        """滚到底部时加载下一页目录"""
+        sb = self.dir_list.verticalScrollBar()
+        if sb.maximum() > 0 and value >= sb.maximum() - 2:
+            self._load_next_dir_page()
+
+    def _on_dir_clicked(self, item):
+        idx = self.dir_list.row(item)
+        if idx != self.index:
+            self._load(idx)
+
+    def toggle_dir(self):
+        """收纳/展开目录栏"""
+        self._dir_expanded = not self._dir_expanded
+        self.dir_panel.setVisible(self._dir_expanded)
+
+    # ---------- 阅读样式 ----------
+    def _apply_text_style(self):
+        """按当前字号与主题刷新正文样式"""
+        bg, fg = READER_THEMES[self._theme]
+        dark = self._theme in ("夜间灰", "纯黑")
+
+        # 整个窗口统一背景色（否则工具栏/底部会残留默认灰底）
+        self.setStyleSheet(
+            STYLE + f"""
+            QMainWindow, QWidget#readRoot, QWidget#readArea {{ background: {bg}; }}
+            QWidget#dirPanel {{ background: {bg}; border-right: 1px solid {BORDER}; }}
+            """
+        )
+        self.dir_panel.setStyleSheet(
+            f"background:{bg}; border-right:1px solid {BORDER};"
+        )
+        self.text.setStyleSheet(
+            f"QTextEdit {{ background:{bg}; color:{fg}; border:none;"
+            f"padding:16px 24px; font-size:{self._font_size}px; }}"
+        )
+        self.dir_list.setStyleSheet(
+            f"QListWidget {{ border:none; background:{bg}; color:{fg}; outline:none; }}"
+            f"QListWidget::item {{ padding:6px 4px; border-radius:4px; }}"
+            f"QListWidget::item:selected {{ background:{PRIMARY}; color:#fff; }}"
+            f"QListWidget::item:hover {{ background:#e6f4ff; color:{TEXT}; }}"
+        )
+        self.dir_loading.setStyleSheet(f"color:{fg}; font-size:12px;")
+        # 页码：白底小标签，和主题背景区分开
+        page_fg = "#303133" if not dark else "#c8c8c8"
+        page_bg = "#ffffff" if not dark else "#3a3a3a"
+        self.lbl_status.setStyleSheet(
+            f"color:{page_fg}; background:{page_bg}; font-size:12px;"
+            f"border:1px solid {BORDER if not dark else '#555'};"
+            f"border-radius:4px; padding:3px 8px;"
+        )
+        # 工具栏上的普通文字标签
+        for lab in self._bar_labels:
+            lab.setStyleSheet(f"color:{fg}; font-size:12px; background:transparent;")
+        self.lbl_font.setStyleSheet(f"color:{fg}; font-size:12px; background:transparent;")
+        self.lbl_book.setStyleSheet(
+            f"color:{PRIMARY}; font-weight:bold; font-size:14px; background:transparent;"
+        )
+
+        if dark:
+            btn_css = (
+                f"QPushButton {{ background:#3a3a3a; color:{fg};"
+                f"border:1px solid #555; border-radius:4px; padding:6px 16px; }}"
+                f"QPushButton:hover {{ background:#4a4a4a; color:#fff; }}"
+            )
+            small_css = (
+                f"QPushButton {{ background:#3a3a3a; color:{fg};"
+                f"border:1px solid #555; border-radius:4px; padding:2px; }}"
+                f"QPushButton:hover {{ background:#4a4a4a; color:#fff; }}"
+            )
+            self.cmb_theme.setStyleSheet(
+                f"QComboBox {{ background:#3a3a3a; color:{fg};"
+                f"border:1px solid #555; border-radius:4px; padding:5px 8px; }}"
+            )
+            bar_bg = "#3a3a3a"
+        else:
+            btn_css = (
+                f"QPushButton {{ background:#fff; color:{TEXT};"
+                f"border:1px solid {BORDER}; border-radius:4px; padding:6px 16px; }}"
+                f"QPushButton:hover {{ color:{PRIMARY}; border-color:{PRIMARY}; }}"
+            )
+            small_css = (
+                f"QPushButton {{ background:#fff; color:{TEXT};"
+                f"border:1px solid {BORDER}; border-radius:4px; padding:2px; }}"
+                f"QPushButton:hover {{ color:{PRIMARY}; border-color:{PRIMARY}; }}"
+            )
+            self.cmb_theme.setStyleSheet(
+                f"QComboBox {{ background:#fff; color:{TEXT};"
+                f"border:1px solid {BORDER}; border-radius:4px; padding:5px 8px; }}"
+            )
+            bar_bg = "#e8e8e8"
+
+        # 进度条跟随主题
+        self.progress.setStyleSheet(
+            f"QProgressBar {{ border:none; border-radius:2px; background:{bar_bg}; }}"
+            f"QProgressBar::chunk {{ background:{PRIMARY}; border-radius:2px; }}"
+        )
+        # 滚动条跟随主题：竖向细，横向同样细且用同一套配色
+        if dark:
+            track, handle, handle_hover = bg, "#555", "#777"
+        else:
+            track, handle, handle_hover = bg, "#d0d0d0", "#b0b0b0"
+        sb_css = (
+            f"QScrollBar:vertical {{ width:8px; background:{track}; border:none; margin:0; }}"
+            f"QScrollBar::handle:vertical {{ background:{handle}; border-radius:4px;"
+            f"min-height:30px; margin:1px 0; }}"
+            f"QScrollBar::handle:vertical:hover {{ background:{handle_hover}; }}"
+            f"QScrollBar:horizontal {{ height:8px; background:{track}; border:none; margin:0; }}"
+            f"QScrollBar::handle:horizontal {{ background:{handle}; border-radius:4px;"
+            f"min-width:30px; margin:0 1px; }}"
+            f"QScrollBar::handle:horizontal:hover {{ background:{handle_hover}; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}"
+            f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width:0; }}"
+            f"QScrollBar::add-page, QScrollBar::sub-page {{ background:{track}; }}"
+        )
+        self.text.verticalScrollBar().setStyleSheet(sb_css)
+        self.text.horizontalScrollBar().setStyleSheet(sb_css)
+        self.dir_list.verticalScrollBar().setStyleSheet(sb_css)
+        self.dir_list.horizontalScrollBar().setStyleSheet(sb_css)
+
+        for btn in (self.btn_prev, self.btn_next, self.btn_toggle_dir):
+            btn.setStyleSheet(btn_css)
+        for btn in (self.btn_font_dec, self.btn_font_inc):
+            btn.setStyleSheet(small_css)
+
+    def _set_font_size(self, size):
+        size = max(READER_FONT_MIN, min(READER_FONT_MAX, int(size)))
+        if size == self._font_size:
+            return
+        self._font_size = size
+        self.lbl_font.setText(str(size))
+        self._apply_text_style()
+        self._settings.setValue("font_size", size)
+
+    def _set_theme(self, name):
+        if name not in READER_THEMES:
+            return
+        self._theme = name
+        self._settings.setValue("theme", name)
+        if hasattr(self, "text"):   # UI 尚未构建完成时只记状态
+            self._apply_text_style()
+
+    # ---------- 章节加载 ----------
+    def _start_chapter_worker(self, idx, on_ok, on_fail):
+        """启动章节加载。
+
+        不并发：同一时刻只允许一个 worker。切换章节时若已有 worker 在跑，
+        只登记最新目标，等它结束后再加载最新章，避免线程堆积导致崩溃。
+        """
+        self._want_index = idx
+        self._want_ok = on_ok
+        self._want_fail = on_fail
+        if self._worker is not None and self._worker.isRunning():
+            # 已有任务在跑，标记取消；它结束后会接着加载最新目标
+            self._worker.cancel()
+            return
+        self._spawn_chapter_worker()
+
+    def _spawn_chapter_worker(self):
+        idx = self._want_index
+        if idx is None:
+            return
+        worker = ChapterWorker(self.book_id, list(self.chapters), idx, prefetch=2)
+        self._worker = worker
+        self._workers.append(worker)
+
+        def on_done():
+            # 线程结束：若目标已变，继续加载最新目标
+            if worker in self._workers:
+                self._workers.remove(worker)
+            if self._worker is worker:
+                self._worker = None
+            worker.deleteLater()
+            if self._want_index is not None and self._want_index != idx \
+                    and self.isVisible():
+                self._spawn_chapter_worker()
+
+        worker.ok.connect(lambda i, t: (
+            self._want_ok(i, t) if i == self._want_index and self._want_ok else None
+        ))
+        worker.failed.connect(lambda i, e: (
+            self._want_fail(i, e) if i == self._want_index and self._want_fail else None
+        ))
+        worker.finished.connect(on_done)
+        worker.start()
+
+    def _release_worker(self, worker):
+        if worker in self._workers:
+            self._workers.remove(worker)
+        if self._worker is worker:
+            self._worker = None
+        worker.deleteLater()
+
+    def _load(self, idx):
+        if not (0 <= idx < len(self.chapters)):
+            return
+        # 切换章节：递增序号，旧请求结果直接丢弃
+        self._load_seq += 1
+        seq = self._load_seq
+        self.index = idx
+        ch = self.chapters[idx]
+        self.dir_list.setCurrentRow(idx)
+        if reader.cache_has(self.book_id, idx):
+            text = reader.fetch_chapter_text(self.book_id, ch)
+            self._show(idx, text, cached=True)
+            return
+
+        self.lbl_status.setText("加载中...")
+        self.text.setPlainText("")
+        self.btn_prev.setEnabled(idx > 0)
+        self.btn_next.setEnabled(idx < len(self.chapters) - 1)
+
+        def on_ok(i, text):
+            if seq == self._load_seq:
+                self._show(i, text, cached=False)
+
+        def on_fail(i, err):
+            if seq == self._load_seq:
+                self.lbl_status.setText("加载失败")
+                self.text.setPlainText(
+                    f"本章加载失败。\n\n{err}\n\n可点「下一章」继续，或稍后重试。"
+                )
+
+        self._start_chapter_worker(idx, on_ok, on_fail)
+
+    def _show(self, idx, text, cached):
+        ch = self.chapters[idx]
+        self.text.setPlainText(f"{ch['title']}\n\n{text}")
+        self.text.moveCursor(QTextCursor.Start)
+        self.btn_prev.setEnabled(idx > 0)
+        # 末尾且还有更多目录时，允许继续加载
+        self.btn_next.setEnabled(idx < len(self.chapters) - 1 or self._has_more)
+        tag = "（缓存）" if cached else ""
+        self.lbl_status.setText(f"{idx+1} / {len(self.chapters)} {tag}")
+        # 阅读进度条
+        total = max(1, len(self.chapters))
+        self.progress.setValue(int((idx + 1) * 100 / total))
+        try:
+            reader.record_progress(
+                self.book_id, self.book_title, idx, ch["title"], self.cover
+            )
+        except Exception:
+            pass  # 记录失败不影响阅读
+
+    # ---------- 翻章 ----------
+    def prev_chapter(self):
+        if self.index > 0:
+            self._load(self.index - 1)
+
+    def next_chapter(self):
+        if self.index < len(self.chapters) - 1:
+            self._load(self.index + 1)
+        elif self._has_more and not self._loading_dir:
+            # 已到本页末章，先加载下一页目录再继续
+            self._load_next_dir_page()
+            self.lbl_status.setText("正在加载后续章节...")
+
+    def shutdown(self):
+        """停止所有后台线程。
+
+        关键：QThread 对象必须存活到线程真正结束，否则 Python GC 回收它时
+        Qt 会报 "QThread: Destroyed while thread is still running" 并让进程崩溃。
+        策略：先请求协作取消 → 等待 → 仍不退出则 terminate 兜底 → 再等待。
+        """
+        self._want_index = None
+        self._want_ok = None
+        self._want_fail = None
+        for w in list(self._workers):
+            if hasattr(w, "cancel"):
+                w.cancel()
+
+        for w in list(self._workers):
+            if not w.isRunning():
+                continue
+            if w.wait(3000):
+                continue
+            # 网络请求卡住：强制终止线程，避免退出时崩溃
+            w.terminate()
+            w.wait(1000)
+
+        self._workers.clear()
+        self._worker = None
+        self._dir_worker = None
+        self.closed.emit()
+
+    def closeEvent(self, event):
+        # 标记为用户主动关闭，主窗口据此从列表中移除
+        self.setProperty("user_closed", True)
+        self.shutdown()
+        super().closeEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -135,9 +670,16 @@ class MainWindow(QMainWindow):
         self.cover_loaders = []
         # 设置持久化（写入用户配置目录，不随 exe 重启丢失）
         self.settings = QSettings("ShuhaigeCrawler", "Settings")
+        # 速度统计：上次进度的时间与完成数
+        self._last_progress = None
+        self._boss_hidden = False
+        self._reader_windows = []
+        self._hidden_readers = []   # 老板键隐藏时暂存原本可见的阅读窗口
 
         self._build_ui()
         self._restore_settings()
+        self.boss_key = BossKey(QApplication.instance(), int(self.winId()), self._toggle_boss)
+        self.apply_boss_key()
         self.load_library()
         self.refresh_unfinished()
         # 窗口显示后按 4:1 设置书库/详情宽度
@@ -148,12 +690,43 @@ class MainWindow(QMainWindow):
         self.spin_workers.setValue(int(self.settings.value("workers", 2)))
         self.spin_delay.setValue(float(self.settings.value("delay", 0.5)))
         self.edt_output.setText(str(self.settings.value("output_dir", "")))
+        self.boss_key_edit.setKeySequence(
+            str(self.settings.value("boss_key", "Shift+Alt+Q"))
+        )
 
     def _save_settings(self):
         """保存当前爬取设置"""
         self.settings.setValue("workers", self.spin_workers.value())
         self.settings.setValue("delay", self.spin_delay.value())
         self.settings.setValue("output_dir", self.edt_output.text().strip())
+        self.settings.setValue("boss_key", self.boss_key_edit.keySequence().toString())
+
+    def apply_boss_key(self):
+        """按当前输入框中的组合键重新注册全局热键"""
+        ok = self.boss_key.set_sequence(self.boss_key_edit.keySequence())
+        if not ok:
+            self.boss_lbl.setText("⚠ 热键注册失败（可能被其他程序占用）")
+        else:
+            self.boss_lbl.setText("已生效（全局，最小化也有效）")
+
+    def _toggle_boss(self):
+        """老板键触发：隐藏/恢复主窗口及所有阅读窗口（含任务栏图标）"""
+        if self._boss_hidden:
+            # 恢复：只重新显示隐藏前本来就开着的窗口
+            self.showNormal()
+            self.activateWindow()
+            self.raise_()
+            for w in self._hidden_readers:
+                w.showNormal()
+            self._hidden_readers = []
+            self._boss_hidden = False
+        else:
+            # 记录当前可见的阅读窗口，隐藏后据此恢复
+            self._hidden_readers = [w for w in self._reader_windows if w.isVisible()]
+            for w in self._hidden_readers:
+                w.hide()
+            self.hide()
+            self._boss_hidden = True
 
     @staticmethod
     def _field(text):
@@ -199,11 +772,15 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tab_browse = QWidget()
         self.tab_unfinished = QWidget()
+        self.tab_shelf = QWidget()
         self.tabs.addTab(self.tab_browse, "书库 / 搜索")
+        self.tabs.addTab(self.tab_shelf, "阅读书架")
         self.tabs.addTab(self.tab_unfinished, "未完成列表")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         v.addWidget(self.tabs, 1)
 
         self._build_browse_tab()
+        self._build_shelf_tab()
         self._build_unfinished_tab()
 
         # 爬取控制
@@ -258,19 +835,191 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.btn_open)
         cl.addLayout(row2)
 
+        # 速度预设 + 老板键设置
+        row3 = QHBoxLayout()
+        row3.addWidget(self._field("速度预设:"))
+        for label, workers, delay in [
+            ("保守", 2, 1.0), ("均衡", 2, 0.5), ("激进", 4, 0.2)
+        ]:
+            btn = QPushButton(label)
+            btn.setObjectName("secondary")
+            btn.clicked.connect(
+                lambda _, w=workers, d=delay: self._apply_preset(w, d)
+            )
+            row3.addWidget(btn)
+        row3.addSpacing(16)
+        row3.addWidget(self._field("老板键:"))
+        self.boss_key_edit = QKeySequenceEdit()
+        self.boss_key_edit.setFixedWidth(150)
+        self.boss_key_edit.setKeySequence("Shift+Alt+Q")
+        self.boss_key_edit.keySequenceChanged.connect(self.apply_boss_key)
+        row3.addWidget(self.boss_key_edit)
+        btn_boss = QPushButton("应用")
+        btn_boss.setObjectName("secondary")
+        btn_boss.clicked.connect(self.apply_boss_key)
+        row3.addWidget(btn_boss)
+        self.boss_lbl = QLabel("")
+        self.boss_lbl.setObjectName("hint")
+        row3.addWidget(self.boss_lbl)
+        row3.addStretch()
+        cl.addLayout(row3)
+
         self.progress = QProgressBar()
         self.progress.setValue(0)
         cl.addWidget(self.progress)
         self.lbl_progress = QLabel("就绪")
         self.lbl_progress.setObjectName("hint")
         cl.addWidget(self.lbl_progress)
+        self.lbl_speed = QLabel("")
+        self.lbl_speed.setObjectName("speed")
+        cl.addWidget(self.lbl_speed)
         self.lbl_rate = QLabel("")
         self.lbl_rate.setObjectName("rate")
         self.lbl_rate.setWordWrap(True)
         self.lbl_rate.setVisible(False)  # 平时隐藏，限流时才显示
         cl.addWidget(self.lbl_rate)
+        cl.addWidget(self._build_log_panel())
         ctrl.setLayout(cl)
         v.addWidget(ctrl)
+
+    def _build_log_panel(self):
+        """可折叠日志面板，默认收起"""
+        panel = QWidget()
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(4)
+        header = QHBoxLayout()
+        self.log_toggle = QPushButton("▸ 运行日志")
+        self.log_toggle.setObjectName("collapse")
+        self.log_toggle.clicked.connect(self._toggle_log)
+        header.addWidget(self.log_toggle)
+        header.addStretch()
+        btn_clear = QPushButton("清空")
+        btn_clear.setObjectName("secondary")
+        btn_clear.clicked.connect(lambda: self.log_view.clear())
+        header.addWidget(btn_clear)
+        pv.addLayout(header)
+        self.log_view = QTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setFixedHeight(140)
+        self.log_view.hide()
+        pv.addWidget(self.log_view)
+        return panel
+
+    def _toggle_log(self):
+        visible = self.log_view.isVisible()
+        self.log_view.setVisible(not visible)
+        self.log_toggle.setText("▾ 运行日志" if not visible else "▸ 运行日志")
+
+    def _log(self, text):
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.log_view.append(f"[{ts}] {text}")
+
+    def _apply_preset(self, workers, delay):
+        """应用速度预设"""
+        self.spin_workers.setValue(workers)
+        self.spin_delay.setValue(delay)
+        self._log(f"速度预设：并发 {workers}，间隔 {delay}s")
+
+    def _build_shelf_tab(self):
+        lay = QVBoxLayout(self.tab_shelf)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        tip = QLabel("最近在线看过的书，双击或点「继续阅读」从上次看到的章节接着读")
+        tip.setObjectName("hint")
+        head.addWidget(tip)
+        head.addStretch()
+        btn_refresh = QPushButton("刷新")
+        btn_refresh.setObjectName("secondary")
+        btn_refresh.clicked.connect(self.refresh_shelf)
+        head.addWidget(btn_refresh)
+        lay.addLayout(head)
+
+        self.shelf_table = QTableWidget()
+        self.shelf_table.setColumnCount(5)
+        self.shelf_table.setHorizontalHeaderLabels(
+            ["书名", "读到", "章节名", "最近阅读", "操作"]
+        )
+        h = self.shelf_table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.Fixed)
+        h.setSectionResizeMode(1, QHeaderView.Fixed)
+        h.setSectionResizeMode(2, QHeaderView.Stretch)
+        h.setSectionResizeMode(3, QHeaderView.Fixed)
+        h.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.shelf_table.setColumnWidth(0, 220)
+        self.shelf_table.setColumnWidth(1, 90)
+        self.shelf_table.setColumnWidth(3, 140)
+        self.shelf_table.setColumnWidth(4, 230)
+        self.shelf_table.verticalHeader().setVisible(False)
+        self.shelf_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.shelf_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.shelf_table.setAlternatingRowColors(True)
+        self.shelf_table.setShowGrid(True)
+        self.shelf_table.doubleClicked.connect(self._shelf_double_clicked)
+        lay.addWidget(self.shelf_table, 1)
+
+    def _on_tab_changed(self, index):
+        if self.tabs.widget(index) is self.tab_shelf:
+            self.refresh_shelf()
+
+    def _shelf_double_clicked(self, index):
+        self._resume_reading(index.row())
+
+    def refresh_shelf(self):
+        """刷新阅读书架：列出在线阅读过的书及进度"""
+        self.shelf_table.setRowCount(0)
+        for item in reader.list_history():
+            r = self.shelf_table.rowCount()
+            self.shelf_table.insertRow(r)
+            self.shelf_table.setItem(r, 0, QTableWidgetItem(item.get("title", "")))
+            self.shelf_table.setItem(
+                r, 1, QTableWidgetItem(f"第 {item.get('chapter_index', 0)+1} 章")
+            )
+            self.shelf_table.setItem(r, 2, QTableWidgetItem(item.get("chapter_title", "")))
+            self.shelf_table.setItem(r, 3, QTableWidgetItem(item.get("updated", "")))
+            w = QWidget()
+            hl = QHBoxLayout(w)
+            hl.setContentsMargins(2, 2, 2, 2)
+            btn_go = QPushButton("继续阅读")
+            btn_go.setObjectName("secondary")
+            btn_go.clicked.connect(lambda _, row=r: self._resume_reading(row))
+            btn_del = QPushButton("移除")
+            btn_del.setObjectName("secondary")
+            btn_del.clicked.connect(lambda _, row=r: self._remove_history(row))
+            hl.addWidget(btn_go)
+            hl.addWidget(btn_del)
+            self.shelf_table.setCellWidget(r, 4, w)
+
+    def _remove_history(self, row):
+        title_item = self.shelf_table.item(row, 0)
+        if not title_item:
+            return
+        # 按书名找回 book_id
+        for item in reader.list_history():
+            if item.get("title") == title_item.text():
+                reader.remove_history(item["book_id"])
+                break
+        self.refresh_shelf()
+
+    def _resume_reading(self, row):
+        title_item = self.shelf_table.item(row, 0)
+        if not title_item:
+            return
+        for item in reader.list_history():
+            if item.get("title") == title_item.text():
+                self._open_online_reader(
+                    item["book_id"], item["title"], item.get("chapter_index", 0),
+                    item.get("cover", ""),
+                )
+                return
+
+    @staticmethod
+    def _open_path(path):
+        try:
+            os.startfile(path)
+        except OSError as e:
+            QMessageBox.warning(None, "打开失败", str(e))
 
     def _build_browse_tab(self):
         lay = QVBoxLayout(self.tab_browse)
@@ -337,15 +1086,23 @@ class MainWindow(QMainWindow):
         lov.addWidget(self.loading_label)
         self.loading_overlay.hide()
 
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(6)
         self.detail = QTextEdit()
         self.detail.setReadOnly(True)
         self.detail.setPlaceholderText("选择一本书查看详情")
-        splitter.addWidget(self.detail)
+        self.detail.setMinimumWidth(180)
+        rv.addWidget(self.detail, 1)
+        self.btn_read = QPushButton("在线阅读")
+        self.btn_read.setEnabled(False)
+        self.btn_read.clicked.connect(self.open_current_book)
+        rv.addWidget(self.btn_read)
+        splitter.addWidget(right)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 1)  # 书库:详情 = 4:1
         self.browse_splitter = splitter
-        # QTextEdit 默认最小宽度较大，压小以便 4:1 生效
-        self.detail.setMinimumWidth(180)
         lay.addWidget(splitter, 1)
 
         page_bar = QHBoxLayout()
@@ -499,6 +1256,7 @@ class MainWindow(QMainWindow):
             row, col = divmod(i, COLS)
             card = BookCard(b)
             card.mousePressEvent = lambda e, bk=b: self.on_card_click(bk)
+            card.mouseDoubleClickEvent = lambda e, bk=b: self._read_book(bk)
             self.grid.addWidget(card, row, col)
             if b.get("cover"):
                 loader = CoverLoader(i, b["cover"])
@@ -510,14 +1268,76 @@ class MainWindow(QMainWindow):
     def on_card_click(self, book):
         self.lbl_selected.setText(book["title"])
         self.lbl_bookid.setText(book["book_id"])
+        self._current_book = book
+        progress = reader.get_progress(book["book_id"])
+        prog_html = ""
+        if progress:
+            prog_html = (
+                f"<p style='color:{PRIMARY}'><b>上次读到：</b>"
+                f"第 {progress.get('chapter_index',0)+1} 章 {progress.get('chapter_title','')}"
+                f"（{progress.get('updated','')}）</p>"
+            )
         self.detail.setHtml(
             f"<h2 style='color:{PRIMARY}'>{book['title']}</h2>"
             f"<p><b>作者：</b>{book.get('author','')}　<b>分类：</b>{book.get('category','')}　"
             f"<b>状态：</b>{book.get('status','')}</p>"
             f"<p><b>book_id：</b>{book['book_id']}</p>"
             f"<p><b>最新章节：</b>{book.get('latest','')}</p>"
+            f"{prog_html}"
             f"<p><b>简介：</b><br>{book.get('intro','')}</p>"
         )
+        # 在线阅读按钮：点卡片即可直接开始看，无需先下载
+        self.btn_read.setEnabled(True)
+        self.btn_read.setText("继续阅读" if progress else "在线阅读")
+
+    def open_current_book(self):
+        """从书库卡片直接进入在线阅读（无需爬取到本地）"""
+        book = getattr(self, "_current_book", None)
+        if not book:
+            QMessageBox.information(self, "提示", "请先选择一本书")
+            return
+        self._read_book(book)
+
+    def _read_book(self, book):
+        """打开某本书的在线阅读，有历史则从上次章节继续"""
+        progress = reader.get_progress(book["book_id"])
+        start = progress.get("chapter_index", 0) if progress else 0
+        self._open_online_reader(
+            book["book_id"], book["title"], start, book.get("cover", "")
+        )
+
+    def _open_online_reader(self, book_id, title, start_index=0, cover=""):
+        """打开独立阅读窗口；若已有同书窗口则激活它"""
+        # 同一本书已打开：直接激活
+        for w in self._reader_windows:
+            if w.book_id == str(book_id) and not w.property("user_closed"):
+                if not self._boss_hidden:
+                    w.showNormal()
+                    w.raise_()
+                    w.activateWindow()
+                if start_index and w.chapters:
+                    w.jump_to(start_index)
+                return
+
+        win = ReaderWindow(book_id, title, parent=None)
+        win.cover = cover
+        win._pending_start = start_index
+        win.closed.connect(self._on_reader_closed)
+        self._reader_windows.append(win)
+        # 老板键隐藏期间打开：先不显示，恢复时一并显示
+        if self._boss_hidden:
+            self._hidden_readers.append(win)
+        else:
+            win.show()
+        self._set_status(f"正在打开《{title}》...")
+        win.load_first_page()
+
+    def _on_reader_closed(self):
+        # 只移除真正被用户关闭的窗口；老板键隐藏的窗口仍保留在列表中
+        self._reader_windows = [
+            w for w in self._reader_windows if not w.property("user_closed")
+        ]
+        self.refresh_shelf()
 
     def on_cover_loaded(self, row, pixmap):
         # 按 grid 位置找到对应 card
@@ -599,6 +1419,8 @@ class MainWindow(QMainWindow):
             return
         self._save_settings()
         self.progress.setValue(0)
+        self._last_progress = None
+        self.lbl_speed.setText("")
         self.lbl_rate.setText("")
         self.lbl_rate.setVisible(False)
         self._set_status(f"准备爬取《{self.lbl_selected.text()}》...")
@@ -627,18 +1449,36 @@ class MainWindow(QMainWindow):
 
     def _set_status(self, text):
         self.lbl_progress.setText(text)
+        self._log(text)
 
     def on_progress(self, done, total, title, pages):
         pct = int(done * 100 / total) if total else 0
         self.progress.setValue(pct)
         self.lbl_progress.setText(f"{done}/{total} · {title}" + (f" (+{pages}页)" if pages else ""))
+        # 计算瞬时速度与预计剩余时间
+        now = time.monotonic()
+        speed_text = ""
+        if self._last_progress and done > self._last_progress[0]:
+            prev_done, prev_t = self._last_progress
+            elapsed = now - prev_t
+            if elapsed > 0:
+                speed = (done - prev_done) / elapsed
+                remain = (total - done) / speed if speed > 0 and total > done else 0
+                speed_text = f"{speed:.1f} 章/秒"
+                if remain:
+                    mins, secs = divmod(int(remain), 60)
+                    speed_text += f" · 预计还需 {mins}分{secs:02d}秒"
+        self._last_progress = (done, now)
+        self.lbl_speed.setText(speed_text)
 
     def on_rate_limit(self, text):
         self.lbl_rate.setText("⚠ " + text)
         self.lbl_rate.setVisible(True)
+        self._log(f"限流：{text}")
 
     def on_crawl_done(self, data):
         self.progress.setValue(100)
+        self.lbl_speed.setText("")
         self.lbl_rate.setVisible(False)
         self._set_status(
             f"完成：{data.get('success',0)}/{data.get('total',0)} 章成功，失败 {data.get('failed',0)} 章"
@@ -657,6 +1497,7 @@ class MainWindow(QMainWindow):
         done, total = data.get("done", 0), data.get("total", 0)
         title = data.get("title", "")
         self.progress.setValue(int(done * 100 / total) if total else 0)
+        self.lbl_speed.setText("")
         self.lbl_rate.setVisible(False)
         self._set_status(f"爬取中断：已下载 {done}/{total} 章，缓存已保留，可在未完成列表续传")
         self.btn_crawl.setEnabled(True)
@@ -690,15 +1531,27 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_settings()
+        self.boss_key.unregister()
         if self.worker and self.worker.isRunning():
             self.worker.stop()
             self.worker.wait(3000)
         if self.browse_worker and self.browse_worker.isRunning():
             self.browse_worker.terminate()
-            self.browse_worker.wait(300)
-        for loader in self.cover_loaders:
-            if loader.isRunning():
-                loader.wait(300)
+            self.browse_worker.wait(1000)
+        # 封面线程：wait 超时后必须 terminate，否则对象被 GC 时进程崩溃
+        for loader in list(self.cover_loaders):
+            if loader.isRunning() and not loader.wait(1000):
+                loader.terminate()
+                loader.wait(500)
+        self.cover_loaders.clear()
+        # 关闭所有阅读窗口，避免残留后台线程
+        for w in list(self._reader_windows):
+            try:
+                w.shutdown()
+                w.close()
+            except Exception:
+                pass
+        self._reader_windows.clear()
         event.accept()
 
 
