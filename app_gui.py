@@ -675,6 +675,8 @@ class MainWindow(QMainWindow):
         self._boss_hidden = False
         self._reader_windows = []
         self._hidden_readers = []   # 老板键隐藏时暂存原本可见的阅读窗口
+        self._main_was_minimized = False   # 触发老板键前主窗口是否处于最小化
+        self._main_was_visible = True      # 触发老板键前主窗口是否可见（最小化也算）
 
         self._build_ui()
         self._restore_settings()
@@ -710,20 +712,37 @@ class MainWindow(QMainWindow):
             self.boss_lbl.setText("已生效（全局，最小化也有效）")
 
     def _toggle_boss(self):
-        """老板键触发：隐藏/恢复主窗口及所有阅读窗口（含任务栏图标）"""
+        """老板键触发：隐藏/恢复主窗口及所有阅读窗口（含任务栏图标）。
+
+        恢复时还原触发前的窗口状态：若主窗口原本是最小化的，恢复后仍保持最小化，
+        只显示阅读窗口，避免"两个窗口同时弹出"。
+        """
         if self._boss_hidden:
-            # 恢复：只重新显示隐藏前本来就开着的窗口
-            self.showNormal()
-            self.activateWindow()
-            self.raise_()
-            for w in self._hidden_readers:
-                w.showNormal()
+            # 恢复主窗口到触发前的状态
+            if self._main_was_minimized:
+                self.showMinimized()
+            elif self._main_was_visible:
+                self.showNormal()
+                self.activateWindow()
+                self.raise_()
+            # _main_was_visible=False 时主窗口原本就是隐藏的，保持隐藏
+            # 恢复阅读窗口：按各自触发前的状态
+            for w, was_min in self._hidden_readers:
+                if was_min:
+                    w.showMinimized()
+                else:
+                    w.showNormal()
             self._hidden_readers = []
             self._boss_hidden = False
         else:
-            # 记录当前可见的阅读窗口，隐藏后据此恢复
-            self._hidden_readers = [w for w in self._reader_windows if w.isVisible()]
-            for w in self._hidden_readers:
+            # 记录触发前主窗口状态（最小化窗口 isVisible() 仍可能为 True，用 isMinimized 优先）
+            self._main_was_minimized = self.isMinimized()
+            self._main_was_visible = self.isVisible() or self._main_was_minimized
+            # 记录每个可见阅读窗口及其是否最小化
+            self._hidden_readers = [
+                (w, w.isMinimized()) for w in self._reader_windows if w.isVisible()
+            ]
+            for w, _ in self._hidden_readers:
                 w.hide()
             self.hide()
             self._boss_hidden = True
@@ -1324,9 +1343,9 @@ class MainWindow(QMainWindow):
         win._pending_start = start_index
         win.closed.connect(self._on_reader_closed)
         self._reader_windows.append(win)
-        # 老板键隐藏期间打开：先不显示，恢复时一并显示
+        # 老板键隐藏期间打开：先不显示，恢复时一并显示（新窗口按正常状态恢复）
         if self._boss_hidden:
-            self._hidden_readers.append(win)
+            self._hidden_readers.append((win, False))
         else:
             win.show()
         self._set_status(f"正在打开《{title}》...")
