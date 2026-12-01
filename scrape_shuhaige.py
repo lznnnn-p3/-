@@ -67,11 +67,14 @@ class CrawlStopped(Exception):
     """用户主动停止爬取"""
 
 
-def interruptible_sleep(seconds, chunk=0.2):
-    """可被 stop_flag 中断的休眠，避免停止时卡在长 sleep 上。"""
+def interruptible_sleep(seconds, chunk=0.2, respect_stop=True):
+    """可被 stop_flag 中断的休眠，避免停止时卡在长 sleep 上。
+
+    respect_stop=False 供在线阅读使用：用户在下载里点"停止"不应影响阅读。
+    """
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        if stop_flag:
+        if respect_stop and stop_flag:
             raise CrawlStopped()
         time.sleep(min(chunk, max(0, end - time.monotonic())))
 
@@ -157,16 +160,21 @@ def create_session():
     return session
 
 
-def safe_request(url):
+def safe_request(url, use_session=None, respect_stop=True, fixed_delay=None):
     """全局限速 + UA 轮换 + 封禁感知退避的 HTTP GET 请求。
 
     站点对高速/固定客户端做 IP 级封禁。应对策略：
     1. 每次请求轮换 UA（降低被识别概率）
     2. 动态间隔：限流后增大、成功后缓慢回落
     3. 连续连接失败判定为 IP 级封禁，执行长冷却
+
+    use_session: 传入独立 Session 时不使用全局 session（供在线阅读隔离）
+    respect_stop: False 时不受"停止下载"的 stop_flag 影响（供在线阅读）
+    fixed_delay: 指定时使用该固定间隔而非全局 current_delay（避免被下载限流拖慢）
     """
     global last_request_time, current_delay, consecutive_bans
 
+    http = use_session if use_session is not None else session
     for attempt in range(1, MAX_RETRIES + 1):
         # 每次请求轮换 UA 和基础请求头
         headers = {
@@ -179,12 +187,13 @@ def safe_request(url):
         }
         with rate_lock:
             now = time.monotonic()
-            wait = max(0.0, current_delay + random.uniform(0, 0.3) - (now - last_request_time))
+            base_delay = fixed_delay if fixed_delay is not None else current_delay
+            wait = max(0.0, base_delay + random.uniform(0, 0.3) - (now - last_request_time))
             if wait > 0:
-                interruptible_sleep(wait)
+                interruptible_sleep(wait, respect_stop=respect_stop)
             last_request_time = time.monotonic()
         try:
-            resp = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+            resp = http.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
             # 成功：连续封禁清零，动态间隔缓慢回落（但不低于基础值）
             consecutive_bans = 0
@@ -223,7 +232,7 @@ def safe_request(url):
                 print(f"\n  [WARN] {msg} 连续封禁={consecutive_bans}", flush=True)
             _notify("rate_limit", text=msg, attempt=attempt, wait=wait,
                     bans=consecutive_bans, delay=current_delay)
-            interruptible_sleep(wait)
+            interruptible_sleep(wait, respect_stop=respect_stop)
 
 
 def log_line(message):
@@ -584,6 +593,7 @@ def crawl(book_id, workers=None, dir_workers=None, delay=None,
     进度通过 set_notifier() 注册的回调上报。
     """
     global temp_dir, total_chapters, CH_WORKERS, DIR_WORKERS, current_delay, stop_flag, completed_count
+    global notifier
     stop_flag = False
     completed_count = 0
     # 硬性上限：防止设置过于激进触发站点封禁
@@ -697,6 +707,9 @@ def crawl(book_id, workers=None, dir_workers=None, delay=None,
         print(f"\n[停止] 已完成 {success}/{total_chapters} 章，缓存已保留")
         session.close()
         _notify("stopped", done=success, total=total_chapters, title=book_title)
+        # 重置停止标志，避免影响后续在线阅读（在线阅读也走 safe_request）
+        stop_flag = False
+        notifier = None
         return ""
     print(f"\n[OK] {success}/{total_chapters} 章成功, {len(failed_list)} 失败")
     print(f"[耗时] {elapsed:.1f} 秒 ({elapsed / 60:.1f} 分钟)")

@@ -10,7 +10,7 @@ import sys
 import time
 import datetime
 
-from PySide6.QtCore import Qt, QTimer, QSettings, Signal
+from PySide6.QtCore import Qt, QTimer, QSettings, Signal, QPoint, QEvent, QSize
 from PySide6.QtGui import QPixmap, QFont, QColor, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -161,11 +161,15 @@ class ReaderWindow(QMainWindow):
         self._want_index = None     # 期望加载的章节序号（串行加载用）
         self._want_ok = None
         self._want_fail = None
-        self._page = 0              # 已加载到第几页目录
         self._has_more = has_more
         self._loading_dir = False
         self._dir_expanded = True
         self._pending_start = 0
+        self._current_page = 0              # 当前目录显示的页码（兼容旧字段）
+        self._dir_loaded_pages = []         # 已加载页码，按升序排列（栈式累加）
+        self._page_from_index = None        # 续读时按目标章号推算的起始页
+        self._total_pages = None            # 目录总页数
+        self._total_chapters = 0            # 全书总章数（页面「共X章」）
         # 阅读样式（持久化）
         self._settings = QSettings("ShuhaigeCrawler", "Reader")
         self._font_size = int(self._settings.value("font_size", READER_FONT_DEFAULT))
@@ -193,6 +197,10 @@ class ReaderWindow(QMainWindow):
         lbl.setStyleSheet(f"color:{TEXT_SECONDARY}; font-size:12px; font-weight:bold;")
         dv.addWidget(lbl)
         self.dir_list = QListWidget()
+        # 关闭横向滚动：长标题用省略号截断，避免底部出现横向滚动条和多余空隙
+        self.dir_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.dir_list.setTextElideMode(Qt.ElideRight)
+        self.dir_list.setWordWrap(False)
         self.dir_list.setStyleSheet(
             "QListWidget { border:none; background:#fff; outline:none; }"
             "QListWidget::item { padding:6px 4px; border-radius:4px; }"
@@ -202,9 +210,13 @@ class ReaderWindow(QMainWindow):
         )
         self.dir_list.itemClicked.connect(self._on_dir_clicked)
         self.dir_list.verticalScrollBar().valueChanged.connect(self._on_dir_scroll)
+        # 目录不足一屏时滚动条无事件，用滚轮继续加载
+        self.dir_list.installEventFilter(self)
         dv.addWidget(self.dir_list, 1)
+        # 加载提示标签：平时隐藏，只在出错时显示，避免底部留空白
         self.dir_loading = QLabel("")
         self.dir_loading.setObjectName("hint")
+        self.dir_loading.setVisible(False)
         dv.addWidget(self.dir_loading)
         h.addWidget(self.dir_panel)
 
@@ -334,85 +346,344 @@ class ReaderWindow(QMainWindow):
             self.index < len(self.chapters) - 1 or self._has_more
         )
 
+    def eventFilter(self, obj, event):
+        """捕获目录列表的滚轮事件：内容不足一屏时也能向上/向下加载。"""
+        if obj is self.dir_list and event.type() == QEvent.Wheel:
+            self._on_dir_wheel(event)
+        return super().eventFilter(obj, event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self.read_overlay.isVisible():
             geo = self.centralWidget().geometry()
             self.read_overlay.setGeometry(0, 0, geo.width(), geo.height())
 
-    # ---------- 目录加载 ----------
+    # ---------- 目录加载（按页） ----------
+    PAGE_SIZE = 50
+
+    def load_first_page(self):
+        """首次打开：续读时只加载目标章所在页，否则加载第1页。"""
+        start = max(0, int(self._pending_start or 0))
+        page = start // self.PAGE_SIZE + 1
+        # 续读目标页记录下来，用于加载后定位
+        self._page_from_index = page
+        self._load_dir_page(page)
+
     def jump_to(self, index):
-        """跳转到指定章号；若该章还没加载目录，则先加载对应页再跳。"""
+        """跳转到指定章号：加载对应目录页后定位。"""
         index = max(0, int(index))
-        if index < len(self.chapters):
+        page = index // self.PAGE_SIZE + 1
+        if self._chapter_ready(index):
             if index != self.index:
                 self._load(index)
             return
-        # 目标章号超出已加载目录，继续加载下一页直到覆盖
-        if self._has_more:
-            self._pending_start = index
-            self.lbl_status.setText(f"正在加载到第 {index+1} 章...")
-            self._load_next_dir_page()
+        self._pending_start = index
+        self._page_from_index = page
+        self._load_dir_page(page)
 
-    def load_first_page(self):
-        self._load_next_dir_page()
+    def _chapter_ready(self, index):
+        return (index < len(self.chapters) and self.chapters[index] is not None)
 
-    def _load_next_dir_page(self):
-        if self._loading_dir or not self._has_more:
+    def _load_dir_page(self, page, side="bottom"):
+        """加载指定页目录（每页50章），结果累加到目录栈。
+
+        side: "bottom" 向下加载（占位提示放在列表末尾）；
+              "top"    向上加载（占位提示放在列表开头）。
+        """
+        if self._loading_dir:
+            return
+        if page in self._dir_loaded_pages:
+            self._select_current_row(scroll=True)
             return
         self._loading_dir = True
-        self.dir_loading.setText("正在加载目录...")
-        worker = DirectoryPageWorker(self.book_id, self._page + 1)
-        worker.ok.connect(self._on_dir_ok)
+        self._loading_side = side
+        self._show_loading_placeholder(side)
+        worker = DirectoryPageWorker(self.book_id, page)
+        worker.ok.connect(
+            lambda t, chs, more, total, total_ch, p=page:
+                self._on_dir_ok(t, chs, more, p, total, total_ch)
+        )
         worker.failed.connect(self._on_dir_failed)
         worker.finished.connect(lambda w=worker: self._release_worker(w))
         self._workers.append(worker)
         self._dir_worker = worker
         worker.start()
 
-    def _on_dir_ok(self, title, chapters, has_more):
+    LOADING_MARKER = -1
+
+    def _show_loading_placeholder(self, side):
+        """在列表顶部/底部插入「正在加载中...」占位项。"""
+        item = QListWidgetItem("  正在加载中...")
+        item.setData(Qt.UserRole, self.LOADING_MARKER)
+        item.setFlags(Qt.NoItemFlags)          # 不可选中/点击
+        # 左对齐：目录标题过长时会出现横向滚动，居中会被挤出可视区
+        item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        # 固定在列宽内，避免参与横向撑宽
+        item.setSizeHint(QSize(self.dir_list.width() - 16, 30))
+        if side == "top":
+            self.dir_list.insertItem(0, item)
+        else:
+            self.dir_list.addItem(item)
+
+    def _remove_loading_placeholder(self):
+        """移除加载占位项。"""
+        for i in range(self.dir_list.count() - 1, -1, -1):
+            if self.dir_list.item(i).data(Qt.UserRole) == self.LOADING_MARKER:
+                self.dir_list.takeItem(i)
+
+    def _on_dir_ok(self, title, chapters, has_more, page, total_pages=0,
+                   total_chapters=0):
         self._loading_dir = False
-        self._page += 1
+        self._remove_loading_placeholder()
         self._has_more = has_more
-        base = len(self.chapters)
-        for i, ch in enumerate(chapters):
-            ch["index"] = base + i
-            self.chapters.append(ch)
-            self.dir_list.addItem(f"{base + i + 1}. {ch['title']}")
         if title:
             self.book_title = title
             self.lbl_book.setText(title)
-        self.dir_loading.setText("" if has_more else "已加载全部目录")
-        # 首次加载完成 / 需要跳到尚未加载的章节
+        # 目录页直接给出总页数与「共X章」准确总数
+        if total_pages:
+            self._total_pages = total_pages
+        if total_chapters:
+            self._total_chapters = total_chapters
+
+        # 把本页章节写入 chapters 对应位置（稀疏填充）
+        base = (page - 1) * self.PAGE_SIZE
+        if len(self.chapters) < base + len(chapters):
+            self.chapters.extend([None] * (base + len(chapters) - len(self.chapters)))
+        for i, ch in enumerate(chapters):
+            idx = base + i
+            ch["index"] = idx
+            self.chapters[idx] = ch
+
+        # 记录已加载页并保持升序（栈式累加）
+        is_new = page not in self._dir_loaded_pages
+        if is_new:
+            self._dir_loaded_pages.append(page)
+            self._dir_loaded_pages.sort()
+        self._current_page = page
+
+        # 渲染目录：以当前视口顶部项为锚点，保证视觉位置不跳
+        self._render_dir_list()
+
+        # 续读定位：目标章在本页则加载正文
         target = getattr(self, "_pending_start", 0)
-        if base == 0 and self.chapters:
-            target = min(max(0, target), 10**9)
-            if target < len(self.chapters):
-                self._pending_start = 0
-                self._load(target)
-            elif self._has_more:
-                # 目标章节在后面几页，继续加载
-                self._load_next_dir_page()
-            else:
-                self._pending_start = 0
-                self._load(len(self.chapters) - 1)
-        elif target and target >= base and target < len(self.chapters):
-            # 续读目标已进入范围
+        if target and self._chapter_ready(target):
             self._pending_start = 0
+            self._page_from_index = None
             self._load(target)
+        elif page == 1 and not target and chapters and self.index == 0 \
+                and not self.text.toPlainText().strip():
+            # 普通打开：加载第1章
+            self._load(0)
+
+    def _dir_anchor(self):
+        """取当前视口顶部可见项，作为重建列表后的定位锚点。
+
+        返回 (anchor_index, offset)，offset 为该项顶部距视口顶部的像素距离。
+        取不到时返回 (None, 0)。
+        """
+        top_row = self.dir_list.indexAt(QPoint(0, 0)).row()
+        if top_row < 0:
+            # 视口顶部无项（滚动在项之间），退而取前一行
+            top_row = max(0, self.dir_list.indexAt(QPoint(0, 1)).row())
+        if top_row < 0 or top_row >= self.dir_list.count():
+            return None, 0
+        item = self.dir_list.item(top_row)
+        anchor_index = item.data(Qt.UserRole)
+        if anchor_index == self.LOADING_MARKER:
+            return None, 0
+        offset = self.dir_list.visualItemRect(item).top()
+        return anchor_index, offset
+
+    def _render_dir_list(self):
+        """按已加载页顺序渲染全部章节（栈式累加，不替换已有内容）。
+
+        关键：以渲染前视口顶部项为锚点，渲染后把它还原到相同视觉位置，
+        这样新内容只在下方（追加）或上方（前插）自然延伸，不会跳到最上/最下。
+        """
+        if getattr(self, "_showing_dir", False):
+            return
+        self._showing_dir = True
+
+        anchor_index, anchor_offset = self._dir_anchor()
+        sb = self.dir_list.verticalScrollBar()
+        old_value = sb.value()
+        # 临时断开滚动信号，避免重建列表时触发翻页
+        try:
+            sb.valueChanged.disconnect(self._on_dir_scroll)
+        except Exception:
+            pass
+
+        self.dir_list.clear()
+        # 逐页、逐章渲染；注意必须逐个 addItem，addItems 会丢失文本和 data
+        for p in self._dir_loaded_pages:
+            base = (p - 1) * self.PAGE_SIZE
+            for i in range(self.PAGE_SIZE):
+                idx = base + i
+                if idx >= len(self.chapters):
+                    break
+                ch = self.chapters[idx]
+                if ch is None:
+                    continue
+                item = QListWidgetItem(f"{idx+1}. {ch['title']}")
+                item.setData(Qt.UserRole, idx)
+                self.dir_list.addItem(item)
+
+        # 还原锚点位置：让 anchor 项回到它原来的视口位置，
+        # 这样新加载的内容只会从下方（追加）或上方（前插）延伸出来。
+        if anchor_index is not None:
+            row = self._find_row_by_index(anchor_index)
+            if row >= 0:
+                self._scroll_row_to_offset(row, anchor_offset)
+            else:
+                sb.setValue(min(old_value, sb.maximum()))
+        else:
+            # 没有锚点（首次渲染）：保持在原位置（通常是顶部）
+            sb.setValue(min(old_value, sb.maximum()))
+
+        # 注意：不能再调 setCurrentRow/scrollToItem 做「选中」，
+        # 它们会强制把选中行滚进视野，正是导致跳到当前章节位置的原因。
+        # 改为只设置选中标记、不动滚动位置。
+        self._mark_current_row_silently()
+
+        sb.valueChanged.connect(self._on_dir_scroll)
+        self._showing_dir = False
+        self.dir_loading.setText("")
+        self.dir_loading.setVisible(False)
+
+    def _mark_current_row_silently(self):
+        """仅设置选中标记，绝不改变滚动位置。
+
+        用 setCurrentRow 会滚动到该项；这里通过 blockSignals + 临时保存/恢复
+        滚动条位置，确保视觉完全不动。
+        """
+        row = self._find_row_by_index(self.index)
+        if row < 0:
+            return
+        sb = self.dir_list.verticalScrollBar()
+        saved = sb.value()
+        self.dir_list.blockSignals(True)
+        try:
+            self.dir_list.setCurrentRow(row)
+        finally:
+            self.dir_list.blockSignals(False)
+        if sb.value() != saved:
+            sb.setValue(saved)
+
+    def _find_row_by_index(self, idx):
+        """在目录列表中查找全局章节序号对应的行号，找不到返回 -1。"""
+        for i in range(self.dir_list.count()):
+            if self.dir_list.item(i).data(Qt.UserRole) == idx:
+                return i
+        return -1
+
+    def _scroll_row_to_offset(self, row, target_offset):
+        """把第 row 行滚动到视口顶部偏移 target_offset 的位置。
+
+        做法：用 scrollToItem(PositionAtTop) 把锚点行对齐到顶部，
+        再按 target_offset 反向补偿，最后用实际 rect 值精修。
+        """
+        item = self.dir_list.item(row)
+        if item is None:
+            return
+        self.dir_list.doItemsLayout()
+        sb = self.dir_list.verticalScrollBar()
+
+        # 先把锚点行滚到视口顶部
+        self.dir_list.scrollToItem(item, QAbstractItemView.PositionAtTop)
+        self.dir_list.doItemsLayout()
+
+        # 补偿 offset：target_offset 是原始距顶部距离
+        for _ in range(4):
+            top = self.dir_list.visualItemRect(item).top()
+            delta = top - target_offset
+            if delta == 0:
+                break
+            new_val = max(0, min(sb.value() + delta, sb.maximum()))
+            if new_val == sb.value():
+                break
+            sb.setValue(new_val)
+            self.dir_list.doItemsLayout()
+
+    def _select_current_row(self, scroll=True):
+        """选中当前章节所在的目录项。
+
+        scroll=False：只设选中态，绝不移动滚动条（渲染时用，避免飘动）。
+        scroll=True ：目标不在可视区时才滚动，且只滚到刚好可见。
+        """
+        for i in range(self.dir_list.count()):
+            item = self.dir_list.item(i)
+            if item.data(Qt.UserRole) != self.index:
+                continue
+            if not scroll:
+                self.dir_list.setCurrentRow(i)
+                return
+            # 用行号与可见行范围判断，比 visualItemRect 更可靠
+            first = self.dir_list.indexAt(QPoint(0, 0)).row()
+            last = self.dir_list.indexAt(QPoint(0, self.dir_list.viewport().height() - 1)).row()
+            if first < 0:
+                first = 0
+            if last < 0:
+                last = self.dir_list.count() - 1
+            self.dir_list.setCurrentRow(i)
+            if i < first or i > last:
+                self.dir_list.scrollToItem(item, QAbstractItemView.EnsureVisible)
+            return
 
     def _on_dir_failed(self, page, err):
         self._loading_dir = False
+        self._remove_loading_placeholder()
         self.dir_loading.setText(f"目录加载失败：{err}")
+        self.dir_loading.setVisible(True)
 
     def _on_dir_scroll(self, value):
-        """滚到底部时加载下一页目录"""
+        """滚动到底/顶时继续加载目录（栈式累加，不清空已有内容）。
+
+        内容不足一屏时滚动条最大值为 0，此时按滚动方向无法判断，
+        改为在列表底部/顶部被点击或滚轮操作时由 wheel 事件补触发。
+        """
+        if getattr(self, "_showing_dir", False):
+            return
         sb = self.dir_list.verticalScrollBar()
-        if sb.maximum() > 0 and value >= sb.maximum() - 2:
-            self._load_next_dir_page()
+        loaded = self._dir_loaded_pages
+        if not loaded:
+            return
+        at_bottom = sb.maximum() <= 0 or value >= sb.maximum() - 2
+        at_top = value <= 2
+        if sb.maximum() <= 0:
+            # 不足一屏：无法靠滚动区分方向，交由 wheel 事件处理
+            return
+        if at_bottom:
+            last = loaded[-1]
+            if self._total_pages is None or last < self._total_pages:
+                self._load_dir_page(last + 1, side="bottom")
+        elif at_top:
+            first = loaded[0]
+            if first > 1:
+                self._load_dir_page(first - 1, side="top")
+
+    def _on_dir_wheel(self, event):
+        """目录不足一屏时，滚轮向下/向上也能继续加载。"""
+        if getattr(self, "_showing_dir", False):
+            return
+        sb = self.dir_list.verticalScrollBar()
+        if sb.maximum() > 0:
+            return          # 可滚动时交给 _on_dir_scroll
+        loaded = self._dir_loaded_pages
+        if not loaded:
+            return
+        if event.angleDelta().y() < 0:
+            last = loaded[-1]
+            if self._total_pages is None or last < self._total_pages:
+                self._load_dir_page(last + 1, side="bottom")
+        else:
+            first = loaded[0]
+            if first > 1:
+                self._load_dir_page(first - 1, side="top")
 
     def _on_dir_clicked(self, item):
-        idx = self.dir_list.row(item)
+        idx = item.data(Qt.UserRole)
+        if idx is None or idx == self.LOADING_MARKER:
+            return
         if idx != self.index:
             self._load(idx)
 
@@ -603,14 +874,19 @@ class ReaderWindow(QMainWindow):
         worker.deleteLater()
 
     def _load(self, idx):
-        if not (0 <= idx < len(self.chapters)):
+        if not (0 <= idx < len(self.chapters)) or self.chapters[idx] is None:
+            # 章节未加载：先加载其所在目录页
+            page = idx // self.PAGE_SIZE + 1
+            self._pending_start = idx
+            self._load_dir_page(page)
             return
         # 切换章节：递增序号，旧请求结果直接丢弃
         self._load_seq += 1
         seq = self._load_seq
         self.index = idx
         ch = self.chapters[idx]
-        self.dir_list.setCurrentRow(idx)
+        # 目录只显示当前页，定位到对应项（若不在当前页则切换目录页）
+        self._select_dir_index(idx)
         if reader.cache_has(self.book_id, idx):
             text = reader.fetch_chapter_text(self.book_id, ch)
             self._hide_read_loading()
@@ -636,21 +912,54 @@ class ReaderWindow(QMainWindow):
 
         self._start_chapter_worker(idx, on_ok, on_fail)
 
+    def _select_dir_index(self, idx):
+        """选中目录中对应 index 的项。
+
+        只有目标项不在可视区域时才滚动（且只滚到刚好可见），
+        避免每次点击都强制居中导致列表上下飘动。
+        """
+        for i in range(self.dir_list.count()):
+            item = self.dir_list.item(i)
+            if item.data(Qt.UserRole) != idx:
+                continue
+            # 检测目标项是否已在可视范围内
+            rect = self.dir_list.visualItemRect(item)
+            viewport = self.dir_list.viewport().rect()
+            if viewport.contains(rect):
+                # 已可见：只更新选中态，不滚动
+                self.dir_list.setCurrentRow(i)
+            else:
+                self.dir_list.setCurrentRow(i)
+                self.dir_list.scrollToItem(
+                    item, QAbstractItemView.EnsureVisible
+                )
+            return
+
     def _show(self, idx, text, cached):
         ch = self.chapters[idx]
         self.text.setPlainText(f"{ch['title']}\n\n{text}")
         self.text.moveCursor(QTextCursor.Start)
         self.btn_prev.setEnabled(idx > 0)
-        # 末尾且还有更多目录时，允许继续加载
-        self.btn_next.setEnabled(idx < len(self.chapters) - 1 or self._has_more)
+        # 下一章：只要后面还有内容或还有目录页就允许
+        last_loaded = len(self.chapters) - 1
+        self.btn_next.setEnabled(idx < last_loaded or self._has_more)
         tag = "（缓存）" if cached else ""
-        self.lbl_status.setText(f"{idx+1} / {len(self.chapters)} {tag}")
-        # 阅读进度条
-        total = max(1, len(self.chapters))
-        self.progress.setValue(int((idx + 1) * 100 / total))
+        cur_page = idx // self.PAGE_SIZE + 1
+        # 页码：有准确总章数就用它，否则留空避免误导
+        if self._total_chapters:
+            self.lbl_status.setText(
+                f"第{idx+1}/{self._total_chapters}章 {tag}"
+            )
+            pct = int((idx + 1) * 100 / max(1, self._total_chapters))
+        else:
+            self.lbl_status.setText(f"第{idx+1}章 {tag}")
+            pct = 90 if self._has_more else 100
+        self.progress.setValue(max(0, min(100, pct)))
         try:
             reader.record_progress(
-                self.book_id, self.book_title, idx, ch["title"], self.cover
+                self.book_id, self.book_title, idx, ch["title"], self.cover,
+                total_pages=self._total_pages or 0,
+                total_chapters=self._total_chapters or 0,
             )
         except Exception:
             pass  # 记录失败不影响阅读
@@ -661,11 +970,13 @@ class ReaderWindow(QMainWindow):
             self._load(self.index - 1)
 
     def next_chapter(self):
-        if self.index < len(self.chapters) - 1:
-            self._load(self.index + 1)
+        nxt = self.index + 1
+        if nxt < len(self.chapters) and self.chapters[nxt] is not None:
+            self._load(nxt)
         elif self._has_more and not self._loading_dir:
-            # 已到本页末章，先加载下一页目录再继续
-            self._load_next_dir_page()
+            # 已到已加载目录末尾，加载下一页再继续
+            self._pending_start = nxt
+            self._load_dir_page(self._current_page + 1)
             self.lbl_status.setText("正在加载后续章节...")
 
     def shutdown(self):
@@ -1081,6 +1392,8 @@ class MainWindow(QMainWindow):
                 self._open_online_reader(
                     item["book_id"], item["title"], item.get("chapter_index", 0),
                     item.get("cover", ""),
+                    total_pages=item.get("total_pages", 0),
+                    total_chapters=item.get("total_chapters", 0),
                 )
                 return
 
@@ -1406,11 +1719,15 @@ class MainWindow(QMainWindow):
         """打开某本书的在线阅读，有历史则从上次章节继续"""
         progress = reader.get_progress(book["book_id"])
         start = progress.get("chapter_index", 0) if progress else 0
+        total = progress.get("total_pages", 0) if progress else 0
+        total_ch = progress.get("total_chapters", 0) if progress else 0
         self._open_online_reader(
-            book["book_id"], book["title"], start, book.get("cover", "")
+            book["book_id"], book["title"], start, book.get("cover", ""),
+            total_pages=total, total_chapters=total_ch,
         )
 
-    def _open_online_reader(self, book_id, title, start_index=0, cover=""):
+    def _open_online_reader(self, book_id, title, start_index=0, cover="",
+                            total_pages=0, total_chapters=0):
         """打开独立阅读窗口；若已有同书窗口则激活它"""
         # 同一本书已打开：直接激活
         for w in self._reader_windows:
@@ -1426,6 +1743,11 @@ class MainWindow(QMainWindow):
         win = ReaderWindow(book_id, title, parent=None)
         win.cover = cover
         win._pending_start = start_index
+        # 用历史里的总页数/总章数，打开即可显示正确页码与进度
+        if total_pages:
+            win._total_pages = int(total_pages)
+        if total_chapters:
+            win._total_chapters = int(total_chapters)
         win.closed.connect(self._on_reader_closed)
         self._reader_windows.append(win)
         # 老板键隐藏期间打开：先不显示，恢复时一并显示（新窗口按正常状态恢复）

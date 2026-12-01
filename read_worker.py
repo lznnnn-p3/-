@@ -5,14 +5,14 @@
 否则 Python GC 回收对象时会在 Qt 侧触发
 "QThread: Destroyed while thread is still running" 并导致进程崩溃。
 """
-from PySide6.QtCore import QThread, Signal, QObject
+from PySide6.QtCore import QThread, Signal
 
 import online_reader as reader
 
 
 class DirectoryPageWorker(QThread):
     """异步获取一页目录（每页 50 章），供目录栏按需加载。"""
-    ok = Signal(str, list, bool)    # title, chapters, has_more
+    ok = Signal(str, list, bool, int, int)   # title, chapters, has_more, total_pages, total_chapters
     failed = Signal(int, str)       # page, error
 
     def __init__(self, book_id, page=1, parent=None):
@@ -22,11 +22,13 @@ class DirectoryPageWorker(QThread):
 
     def run(self):
         try:
-            title, chapters, has_more = reader.get_directory_page(self.book_id, self.page)
+            title, chapters, has_more, total_pages, total_chapters = (
+                reader.get_directory_page(self.book_id, self.page)
+            )
             if not chapters:
                 self.failed.emit(self.page, "未找到章节，可能是 book_id 无效或站点不可用")
                 return
-            self.ok.emit(title, chapters, has_more)
+            self.ok.emit(title, chapters, has_more, total_pages, total_chapters)
         except Exception as e:
             self.failed.emit(self.page, str(e))
 
@@ -70,9 +72,12 @@ class ChapterWorker(QThread):
         for nxt in range(self.index + 1, min(self.index + 1 + self.prefetch, len(self.chapters))):
             if self._cancelled:
                 return
+            next_ch = self.chapters[nxt]
+            if next_ch is None:   # 该章所在目录页尚未加载，跳过预取
+                continue
             if reader.cache_has(self.book_id, nxt):
                 continue
             try:
-                reader.fetch_chapter_text(self.book_id, self.chapters[nxt])
+                reader.fetch_chapter_text(self.book_id, next_ch)
             except Exception:
                 break
