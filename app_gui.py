@@ -29,6 +29,8 @@ from browse_worker import BrowseWorker
 from read_worker import DirectoryPageWorker, ChapterWorker
 from boss_key import BossKey
 import online_reader as reader
+import txt808_api as txt_api
+from download_worker import SearchWorker, DetailWorker, TXTDownloadWorker
 
 # Ant Design 风格
 PRIMARY = "#1890ff"
@@ -1036,6 +1038,14 @@ class MainWindow(QMainWindow):
         self.browse_worker = None
         self._retired_browse_workers = []  # 已终止但尚未安全释放的浏览线程
         self.cover_loaders = []
+        # 书籍下载（txt808.cc）：独立 session 与后台线程引用
+        self.txt_session = txt_api.create_session()
+        self.txt_search_worker = None
+        self.txt_detail_worker = None
+        self.txt_download_worker = None
+        self._txt_downloading = False
+        self._current_txt_detail = None
+        self._txt_search_seq = 0  # 递增序号，防止旧搜索结果覆盖新结果
         # 设置持久化（写入用户配置目录，不随 exe 重启丢失）
         self.settings = QSettings("ShuhaigeCrawler", "Settings")
         # 速度统计：上次进度的时间与完成数
@@ -1160,18 +1170,21 @@ class MainWindow(QMainWindow):
         self.tab_browse = QWidget()
         self.tab_unfinished = QWidget()
         self.tab_shelf = QWidget()
+        self.tab_download = QWidget()
         self.tabs.addTab(self.tab_browse, "书库 / 搜索")
         self.tabs.addTab(self.tab_shelf, "阅读书架")
         self.tabs.addTab(self.tab_unfinished, "未完成列表")
+        self.tabs.addTab(self.tab_download, "书籍下载")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         v.addWidget(self.tabs, 1)
 
         self._build_browse_tab()
         self._build_shelf_tab()
         self._build_unfinished_tab()
+        self._build_download_tab()
 
-        # 爬取控制
-        ctrl = QGroupBox("爬取控制")
+        # 爬取控制（仅书库/搜索标签页显示）
+        self.ctrl_group = QGroupBox("爬取控制")
         cl = QVBoxLayout()
         row1 = QHBoxLayout()
         row1.addWidget(self._field("选中书籍:"))
@@ -1266,8 +1279,8 @@ class MainWindow(QMainWindow):
         self.lbl_rate.setVisible(False)  # 平时隐藏，限流时才显示
         cl.addWidget(self.lbl_rate)
         cl.addWidget(self._build_log_panel())
-        ctrl.setLayout(cl)
-        v.addWidget(ctrl)
+        self.ctrl_group.setLayout(cl)
+        v.addWidget(self.ctrl_group)
 
     def _build_log_panel(self):
         """可折叠日志面板，默认收起"""
@@ -1347,6 +1360,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.shelf_table, 1)
 
     def _on_tab_changed(self, index):
+        # 爬取控制只在书库/搜索标签页显示
+        self.ctrl_group.setVisible(self.tabs.widget(index) is self.tab_browse)
         if self.tabs.widget(index) is self.tab_shelf:
             self.refresh_shelf()
 
@@ -1546,6 +1561,212 @@ class MainWindow(QMainWindow):
         self.uf_table.setAlternatingRowColors(True)
         self.uf_table.setShowGrid(True)
         lay.addWidget(self.uf_table, 1)
+
+    # ---------- 书籍下载（txt808.cc） ----------
+    def _build_download_tab(self):
+        lay = QVBoxLayout(self.tab_download)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        # 顶部：搜索框 + 搜索按钮
+        top = QHBoxLayout()
+        self.txt_search_box = QLineEdit()
+        self.txt_search_box.setPlaceholderText("输入书名搜索，例如：大主宰")
+        self.txt_search_box.returnPressed.connect(self.do_txt_search)
+        self.btn_txt_search = QPushButton("搜索")
+        self.btn_txt_search.clicked.connect(self.do_txt_search)
+        top.addWidget(self.txt_search_box)
+        top.addWidget(self.btn_txt_search)
+        top.addStretch()
+        lay.addLayout(top)
+
+        # 下载路径设置
+        path_row = QHBoxLayout()
+        path_lab = QLabel("下载路径:")
+        path_lab.setObjectName("field")
+        self.txt_path_edit = QLineEdit()
+        self.txt_path_edit.setReadOnly(True)
+        self.txt_path_edit.setText(str(crawler.BASE_DIR / "download"))
+        self.btn_txt_path = QPushButton("选择目录")
+        self.btn_txt_path.setObjectName("secondary")
+        self.btn_txt_path.clicked.connect(self.choose_txt_path)
+        self.btn_txt_open_path = QPushButton("打开目录")
+        self.btn_txt_open_path.setObjectName("secondary")
+        self.btn_txt_open_path.clicked.connect(self.open_txt_path)
+        path_row.addWidget(path_lab)
+        path_row.addWidget(self.txt_path_edit, 1)
+        path_row.addWidget(self.btn_txt_path)
+        path_row.addWidget(self.btn_txt_open_path)
+        lay.addLayout(path_row)
+
+        # 左侧结果 + 右侧详情
+        splitter = QSplitter(Qt.Horizontal)
+        self.txt_result_list = QListWidget()
+        self.txt_result_list.itemClicked.connect(self._on_txt_item_clicked)
+        splitter.addWidget(self.txt_result_list)
+
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setSpacing(6)
+        self.txt_detail = QTextEdit()
+        self.txt_detail.setReadOnly(True)
+        self.txt_detail.setPlaceholderText("搜索并点击书籍查看详情")
+        rv.addWidget(self.txt_detail, 1)
+        self.btn_txt_download = QPushButton("下载到电脑")
+        self.btn_txt_download.setEnabled(False)
+        self.btn_txt_download.clicked.connect(self.do_txt_download)
+        rv.addWidget(self.btn_txt_download)
+        self.txt_progress = QProgressBar()
+        self.txt_progress.setRange(0, 100)
+        self.txt_progress.setValue(0)
+        self.txt_progress.setTextVisible(True)
+        rv.addWidget(self.txt_progress)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        lay.addWidget(splitter, 1)
+        self.txt_splitter = splitter
+
+    def choose_txt_path(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择下载目录", self.txt_path_edit.text().strip()
+        )
+        if folder:
+            self.txt_path_edit.setText(folder)
+
+    def open_txt_path(self):
+        path = self.txt_path_edit.text().strip() or str(crawler.BASE_DIR / "download")
+        if not os.path.isdir(path):
+            QMessageBox.information(self, "提示", "目录不存在，请先选择下载目录")
+            return
+        os.startfile(path)
+
+    def do_txt_search(self):
+        kw = self.txt_search_box.text().strip()
+        if not kw:
+            QMessageBox.information(self, "提示", "请输入搜索关键词")
+            return
+        self._txt_search_seq += 1
+        seq = self._txt_search_seq
+        self.btn_txt_search.setEnabled(False)
+        self.txt_result_list.clear()
+        self.txt_detail.setPlainText(f"正在搜索「{kw}」...")
+        self.btn_txt_download.setEnabled(False)
+        self._current_txt_detail = None
+        worker = SearchWorker(txt_api.create_session(), kw)
+        worker.result.connect(lambda books, err, s=seq: self._on_txt_search_done(books, err, s))
+        worker.finished_all.connect(lambda w=worker: self._release_txt_worker(w))
+        self.txt_search_worker = worker
+        worker.start()
+
+    def _on_txt_search_done(self, books, err, seq):
+        if seq != self._txt_search_seq:
+            return  # 旧请求结果，丢弃
+        self.btn_txt_search.setEnabled(True)
+        if err:
+            if isinstance(err, txt_api.SearchRateLimit):
+                self.txt_detail.setPlainText(f"搜索过于频繁：{err}")
+            else:
+                self.txt_detail.setPlainText(f"搜索失败：{err}")
+            return
+        if not books:
+            self.txt_detail.setPlainText("未找到相关书籍，请换个关键词试试")
+            return
+        self.txt_result_list.clear()
+        for b in books:
+            item = QListWidgetItem(b["title"])
+            item.setData(Qt.UserRole, b["url"])
+            item.setToolTip(b.get("intro", ""))
+            self.txt_result_list.addItem(item)
+        self.txt_detail.setPlainText(f"找到 {len(books)} 本，点击左侧查看详情")
+
+    def _on_txt_item_clicked(self, item):
+        url = item.data(Qt.UserRole)
+        if not url:
+            return
+        self.txt_detail.setPlainText("正在加载详情...")
+        self.btn_txt_download.setEnabled(False)
+        self._current_txt_detail = None
+        worker = DetailWorker(self.txt_session, url)
+        worker.result.connect(self._on_txt_detail_done)
+        worker.finished_all.connect(lambda w=worker: self._release_txt_worker(w))
+        self.txt_detail_worker = worker
+        worker.start()
+
+    def _on_txt_detail_done(self, detail, err):
+        if err:
+            self.txt_detail.setPlainText(f"加载详情失败：{err}")
+            return
+        if not detail:
+            self.txt_detail.setPlainText("未获取到书籍详情")
+            return
+        self._current_txt_detail = detail
+        lines = [
+            f"书名：{detail.get('title', '')}",
+            f"作者：{detail.get('author', '')}",
+            f"状态：{detail.get('status', '')}",
+            f"分类：{detail.get('category', '')}",
+            f"大小：{detail.get('size', '')}",
+            f"发布时间：{detail.get('date', '')}",
+            "",
+            "【内容简介】",
+            detail.get("intro", ""),
+        ]
+        self.txt_detail.setPlainText("\n".join(lines))
+        self.btn_txt_download.setEnabled(bool(detail.get("down_url")) and not self._txt_downloading)
+
+    def do_txt_download(self):
+        detail = self._current_txt_detail
+        if not detail or not detail.get("down_url"):
+            QMessageBox.information(self, "提示", "请先选择一本书并等待详情加载完成")
+            return
+        if self.txt_download_worker and self.txt_download_worker.isRunning():
+            QMessageBox.information(self, "提示", "正在下载中，请稍候")
+            return
+        dest = self.txt_path_edit.text().strip() or str(crawler.BASE_DIR / "download")
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "提示", f"无法创建下载目录：{e}")
+            return
+        self.btn_txt_download.setEnabled(False)
+        self.txt_progress.setValue(0)
+        self._txt_downloading = True
+        worker = TXTDownloadWorker(self.txt_session, detail["down_url"], dest)
+        worker.progress.connect(self._on_txt_progress)
+        worker.finished_one.connect(self._on_txt_download_done)
+        worker.finished.connect(lambda w=worker: self._release_txt_worker(w))
+        self.txt_download_worker = worker
+        worker.start()
+
+    def _on_txt_progress(self, value):
+        if value < 0:
+            self.txt_progress.setRange(0, 0)  # 忙碌跑马灯
+        else:
+            if self.txt_progress.maximum() == 0:
+                self.txt_progress.setRange(0, 100)
+            self.txt_progress.setValue(value)
+
+    def _on_txt_download_done(self, path, err):
+        self._txt_downloading = False
+        self.txt_progress.setRange(0, 100)
+        detail = self._current_txt_detail
+        self.btn_txt_download.setEnabled(bool(detail and detail.get("down_url")))
+        if err:
+            self.txt_progress.setValue(0)
+            QMessageBox.warning(self, "下载失败", err)
+            return
+        self.txt_progress.setValue(100)
+        QMessageBox.information(self, "下载完成", f"文件已保存：\n{path}")
+
+    def _release_txt_worker(self, worker):
+        """线程结束后释放引用；仍运行的保持引用，避免 QThread 析构崩溃。"""
+        for attr in ("txt_search_worker", "txt_detail_worker", "txt_download_worker"):
+            if getattr(self, attr, None) is worker:
+                setattr(self, attr, None)
+        if not worker.isRunning():
+            worker.deleteLater()
 
     # ---------- 书库/搜索 ----------
     def show_library(self):
@@ -1976,6 +2197,13 @@ class MainWindow(QMainWindow):
                 loader.terminate()
                 loader.wait(500)
         self.cover_loaders.clear()
+        # 书籍下载线程：同样需等待/终止，避免 QThread 析构崩溃
+        for w in (self.txt_search_worker, self.txt_detail_worker, self.txt_download_worker):
+            if w and w.isRunning():
+                w.cancel() if hasattr(w, "cancel") else None
+                if not w.wait(1000):
+                    w.terminate()
+                    w.wait(500)
         # 关闭所有阅读窗口，避免残留后台线程
         for w in list(self._reader_windows):
             try:
